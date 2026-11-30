@@ -66,7 +66,7 @@ python -m ml2.inference_ml2
 
 `ml2/requirements.txt` pins the package versions recorded by the supplied ML-2 requirements: NumPy 2.5.4, pandas 3.0.6, scikit-learn 1.9.1, SciPy 1.18.1, and joblib 1.6.0. The supplied notebook reports Python 3.12.3, and the original model bytes contain scikit-learn 1.9.1 serialization metadata. PyPI metadata and Linux CPython 3.12 wheels were checked for these exact versions; NumPy and SciPy require Python 3.12. Matplotlib is omitted because inference does not use it. The pre-existing root `requirements.txt` is not overwritten.
 
-Model files are trusted project assets because joblib/pickle loading can execute code. Before deserialization, `load_models()` verifies each artifact against the SHA-256 value pinned in `ml2/config.py`, then deserializes those same verified bytes. Model digest changes must be reviewed together with the artifact; do not approve unreviewed model uploads or digest changes. It also rejects missing artifacts, incompatible package versions, `InconsistentVersionWarning`, a changed estimator/target, or an unexpected feature order. No retraining or fallback/dummy model is used.
+Model files are trusted project assets because joblib/pickle loading can execute code. Before deserialization, `load_models()` verifies each artifact against the protected repository-variable SHA-256 values in GitHub Actions, then deserializes those same verified bytes. Actions fails closed if either digest variable is missing. Local runs use the matching hashes pinned in `ml2/config.py`. Model digest changes must be reviewed together with the artifact; do not approve unreviewed model uploads or digest changes. The loader also rejects missing artifacts, incompatible package versions, `InconsistentVersionWarning`, a changed estimator/target, or an unexpected feature order. No retraining or fallback/dummy model is used.
 
 ## GitHub Actions setup and execution
 
@@ -78,6 +78,7 @@ Configure repository settings without adding credentials to files:
 |---|---|---|
 | Secret `BLYNK_TOKEN` | Live; demo only when publishing | Blynk device token. Never print or store it in history. |
 | Variable `BLYNK_BASE_URL` | Optional | Blynk Cloud host; defaults to `https://blynk.cloud`. Both `blynk.cloud` and `https://blynk.cloud` forms are accepted. |
+| Variables `ML2_MODEL_BOBOT_SHA256`, `ML2_MODEL_PAKAN_SHA256` | Required for Actions | Protected, non-secret SHA-256 digests for the supplied model files. Keep these values outside branch-controlled source and update only after model review. |
 | Variable `ML2_HISTORY_ENABLED` | Optional, defaults off | Set to `true` to persist successful live history in the repository. |
 | Variable `ML2_DEMO_PUBLISH_ENABLED` | Optional, defaults off | Must be `true` in addition to the explicit `publish_demo` workflow input to allow demo writes. |
 | Variable `ML2_MODEL_VERSION` | Optional | Non-secret version label, default `gb-cobb500-lolocv-v1`. |

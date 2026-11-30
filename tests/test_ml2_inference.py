@@ -38,6 +38,23 @@ def test_model_digest_is_checked_before_deserialization(tmp_path, monkeypatch):
         inference_ml2.load_models.cache_clear()
 
 
+def test_actions_requires_external_model_digest_variables(monkeypatch):
+    monkeypatch.setenv("GITHUB_ACTIONS", "true")
+    monkeypatch.delenv("ML2_MODEL_BOBOT_SHA256", raising=False)
+    monkeypatch.setattr(inference_ml2, "verify_environment", lambda: None)
+    monkeypatch.setattr(
+        inference_ml2.joblib,
+        "load",
+        lambda *_args, **_kwargs: pytest.fail("artifact loaded without protected digest"),
+    )
+    inference_ml2.load_models.cache_clear()
+    try:
+        with pytest.raises(ModelLoadError, match="protected SHA-256 variable is missing"):
+            inference_ml2.load_models()
+    finally:
+        inference_ml2.load_models.cache_clear()
+
+
 @pytest.mark.parametrize(
     ("age", "weight", "sex", "target_age", "interval"),
     [

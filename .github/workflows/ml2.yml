@@ -61,6 +61,9 @@ jobs:
     timeout-minutes: 20
     permissions:
       contents: read
+    env:
+      ML2_MODEL_BOBOT_SHA256: ${{ vars.ML2_MODEL_BOBOT_SHA256 }}
+      ML2_MODEL_PAKAN_SHA256: ${{ vars.ML2_MODEL_PAKAN_SHA256 }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5

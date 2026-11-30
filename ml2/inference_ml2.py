@@ -3,6 +3,7 @@
 import hashlib
 import io
 import math
+import os
 import warnings
 from functools import lru_cache
 from importlib.metadata import PackageNotFoundError, version
@@ -19,6 +20,7 @@ from ml2.config import (
     MODEL_PACKAGE_VERSIONS,
     MODEL_PAKAN_PATH,
     MODEL_SHA256,
+    MODEL_SHA256_VARIABLES,
 )
 from ml2.errors import ModelLoadError, ModelOutputError
 from ml2.validation import validate_input
@@ -64,7 +66,12 @@ def _validate_model_bundle(bundle, expected_target, path):
 
 
 def _verify_model_digest(path):
-    expected = MODEL_SHA256.get(path.name)
+    expected = os.environ.get(MODEL_SHA256_VARIABLES.get(path.name, ""))
+    if os.environ.get("GITHUB_ACTIONS", "").lower() == "true" and not expected:
+        raise ModelLoadError(
+            f"Required protected SHA-256 variable is missing for {path.name}"
+        )
+    expected = expected or MODEL_SHA256.get(path.name)
     if expected is None:
         raise ModelLoadError(f"No approved SHA-256 for model file: {path.name}")
 
