@@ -132,7 +132,7 @@ Automated tests are in `tests/` and use the real supplied artifacts for model in
 | Ubuntu / Python runtime | PASS — Python 3.12.16. |
 | Pinned dependencies | PASS — NumPy 2.5.4, pandas 3.0.6, scikit-learn 1.9.1, SciPy 1.18.1, and joblib 1.6.0 installed. |
 | Original model loading and SHA-256 checks | PASS — both supplied artifacts loaded after integrity verification; no serialization-version warning. |
-| ML-2 offline tests | PASS — 50 passed, 0 failed, 0 skipped, including T01-T08 and mocked Blynk/storage cases. |
+| ML-2 offline tests | PASS — 51 passed, 0 failed, 0 skipped, including T01-T08 and mocked Blynk/storage cases. |
 | Dry-run, age 21 / 750 g / male | PASS — target 28 days; predicted weight 1268.1 g, feed 774.2 g/bird, ADG 74.0 g/day, and period FCR 1.49. |
 | Dry-run Blynk isolation | PASS — no Blynk client is constructed; live and demo-publish steps are skipped on the push workflow. |
 | Legacy analytics regression | PASS — `analytics.py`, root `requirements.txt`, the existing analytics workflow, and existing historical data are unchanged. Only the new `data/ml2/` files are added. |

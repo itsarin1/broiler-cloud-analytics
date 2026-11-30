@@ -74,6 +74,7 @@ def _verify_model_digest(path):
     expected = expected or MODEL_SHA256.get(path.name)
     if expected is None:
         raise ModelLoadError(f"No approved SHA-256 for model file: {path.name}")
+    expected = expected.strip().lower()
 
     try:
         model_bytes = path.read_bytes()

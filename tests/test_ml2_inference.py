@@ -55,6 +55,16 @@ def test_actions_requires_external_model_digest_variables(monkeypatch):
         inference_ml2.load_models.cache_clear()
 
 
+def test_model_digest_accepts_uppercase_repository_variable(monkeypatch):
+    from ml2.config import MODEL_BOBOT_PATH, MODEL_SHA256
+
+    monkeypatch.setenv(
+        "ML2_MODEL_BOBOT_SHA256",
+        MODEL_SHA256["model_bobot.joblib"].upper(),
+    )
+    assert inference_ml2._verify_model_digest(MODEL_BOBOT_PATH)
+
+
 @pytest.mark.parametrize(
     ("age", "weight", "sex", "target_age", "interval"),
     [
