@@ -5,6 +5,7 @@ import math
 import os
 import random
 import time
+from datetime import datetime
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode, urlsplit, urlunsplit
 from urllib.request import Request, urlopen
@@ -187,6 +188,12 @@ class BlynkClient:
         elif pin == OUTPUT_PINS["published_at"]:
             if not isinstance(value, str) or not value.strip() or len(value) > 64:
                 raise ValueError("V37 requires an ISO 8601 timestamp")
+            try:
+                timestamp = datetime.fromisoformat(value.replace("Z", "+00:00"))
+            except ValueError as exc:
+                raise ValueError("V37 requires an ISO 8601 timestamp") from exc
+            if timestamp.tzinfo is None or timestamp.utcoffset() is None:
+                raise ValueError("V37 requires an explicit timezone offset")
         self._request("update", {pin: str(value)})
 
     def read_output(self, pin):

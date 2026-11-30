@@ -78,20 +78,24 @@ jobs:
         if: github.event_name == 'push' || inputs.execution_mode == 'dry-run'
         env:
           ML2_MODEL_VERSION: ${{ vars.ML2_MODEL_VERSION }}
+          AGE_DAYS: ${{ inputs.age_days || '21' }}
+          WEIGHT_G: ${{ inputs.weight_g || '750' }}
+          SEX: ${{ inputs.sex || 'M' }}
         run: >-
           python -m ml2.blynk_ml2
           --mode dry-run
-          --age "${{ inputs.age_days || '21' }}"
-          --bw "${{ inputs.weight_g || '750' }}"
-          --sex "${{ inputs.sex || 'M' }}"
+          --age "$AGE_DAYS"
+          --bw "$WEIGHT_G"
+          --sex "$SEX"
       - name: Run live inference
         if: github.event_name == 'workflow_dispatch' && inputs.execution_mode == 'live'
         env:
           BLYNK_TOKEN: ${{ secrets.BLYNK_TOKEN }}
           BLYNK_BASE_URL: ${{ vars.BLYNK_BASE_URL }}
           ML2_MODEL_VERSION: ${{ vars.ML2_MODEL_VERSION }}
+          CONFIRM_INPUT_FRESH: ${{ inputs.confirm_input_fresh }}
         run: |
-          if [ "${{ inputs.confirm_input_fresh }}" != "true" ]; then
+          if [ "$CONFIRM_INPUT_FRESH" != "true" ]; then
             echo "Live inference requires explicit confirmation that V3, V22, and V31 are fresh."
             exit 1
           fi
@@ -100,12 +104,15 @@ jobs:
         if: github.event_name == 'workflow_dispatch' && inputs.execution_mode == 'demo-simulation' && inputs.publish_demo != true
         env:
           ML2_MODEL_VERSION: ${{ vars.ML2_MODEL_VERSION }}
+          AGE_DAYS: ${{ inputs.age_days }}
+          WEIGHT_G: ${{ inputs.weight_g }}
+          SEX: ${{ inputs.sex }}
         run: >-
           python -m ml2.blynk_ml2
           --mode demo-simulation
-          --age "${{ inputs.age_days }}"
-          --bw "${{ inputs.weight_g }}"
-          --sex "${{ inputs.sex }}"
+          --age "$AGE_DAYS"
+          --bw "$WEIGHT_G"
+          --sex "$SEX"
       - name: Publish explicitly authorized demo simulation
         if: github.event_name == 'workflow_dispatch' && inputs.execution_mode == 'demo-simulation' && inputs.publish_demo == true
         env:
@@ -113,12 +120,15 @@ jobs:
           BLYNK_BASE_URL: ${{ vars.BLYNK_BASE_URL }}
           ML2_DEMO_PUBLISH_ENABLED: ${{ vars.ML2_DEMO_PUBLISH_ENABLED }}
           ML2_MODEL_VERSION: ${{ vars.ML2_MODEL_VERSION }}
+          AGE_DAYS: ${{ inputs.age_days }}
+          WEIGHT_G: ${{ inputs.weight_g }}
+          SEX: ${{ inputs.sex }}
         run: >-
           python -m ml2.blynk_ml2
           --mode demo-simulation
-          --age "${{ inputs.age_days }}"
-          --bw "${{ inputs.weight_g }}"
-          --sex "${{ inputs.sex }}"
+          --age "$AGE_DAYS"
+          --bw "$WEIGHT_G"
+          --sex "$SEX"
           --publish-demo
       - name: Write workflow summary
         if: always()

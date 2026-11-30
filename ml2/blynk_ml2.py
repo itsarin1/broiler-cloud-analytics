@@ -77,7 +77,9 @@ def publish_prediction(client, result, status, published_at):
         pin: value for pin, value in outputs.items() if pin not in completion_pins
     }
     completion_outputs = {
-        pin: value for pin, value in outputs.items() if pin in completion_pins
+        pin: outputs[pin]
+        for pin in (OUTPUT_PINS["status"], OUTPUT_PINS["published_at"])
+        if pin in completion_pins
     }
     written = []
     try:

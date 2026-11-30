@@ -1,5 +1,7 @@
 """Trusted-file inference for the supplied ML-2 Gradient Boosting models."""
 
+import hashlib
+import io
 import math
 import warnings
 from functools import lru_cache
@@ -16,6 +18,7 @@ from ml2.config import (
     MODEL_BOBOT_PATH,
     MODEL_PACKAGE_VERSIONS,
     MODEL_PAKAN_PATH,
+    MODEL_SHA256,
 )
 from ml2.errors import ModelLoadError, ModelOutputError
 from ml2.validation import validate_input
@@ -60,6 +63,21 @@ def _validate_model_bundle(bundle, expected_target, path):
     return bundle
 
 
+def _verify_model_digest(path):
+    expected = MODEL_SHA256.get(path.name)
+    if expected is None:
+        raise ModelLoadError(f"No approved SHA-256 for model file: {path.name}")
+
+    try:
+        model_bytes = path.read_bytes()
+    except OSError as exc:
+        raise ModelLoadError(f"Could not read {path.name}") from exc
+
+    if hashlib.sha256(model_bytes).hexdigest() != expected:
+        raise ModelLoadError(f"SHA-256 mismatch for {path.name}")
+    return model_bytes
+
+
 @lru_cache(maxsize=1)
 def load_models():
     """Load both original artifacts and reject sklearn serialization warnings."""
@@ -72,10 +90,11 @@ def load_models():
     for path, target in paths:
         if not path.is_file():
             raise ModelLoadError(f"Model file is missing: {path.name}")
+        model_bytes = _verify_model_digest(path)
         try:
             with warnings.catch_warnings():
                 warnings.simplefilter("error", InconsistentVersionWarning)
-                bundle = joblib.load(path)
+                bundle = joblib.load(io.BytesIO(model_bytes))
         except InconsistentVersionWarning as exc:
             raise ModelLoadError(
                 f"scikit-learn serialization version mismatch in {path.name}"

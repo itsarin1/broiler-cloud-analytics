@@ -2,6 +2,8 @@ import math
 
 import pytest
 
+from ml2 import inference_ml2
+from ml2.errors import ModelLoadError
 from ml2.inference_ml2 import load_models, predict_next
 
 
@@ -16,6 +18,24 @@ def test_original_gradient_boosting_artifacts_load_with_expected_schema():
         "interval_days",
     ]
     assert feed_model["features"] == weight_model["features"]
+
+
+def test_model_digest_is_checked_before_deserialization(tmp_path, monkeypatch):
+    tampered_model = tmp_path / "model_bobot.joblib"
+    tampered_model.write_bytes(b"not the approved model artifact")
+    monkeypatch.setattr(inference_ml2, "MODEL_BOBOT_PATH", tampered_model)
+    monkeypatch.setattr(inference_ml2, "verify_environment", lambda: None)
+    monkeypatch.setattr(
+        inference_ml2.joblib,
+        "load",
+        lambda *_args, **_kwargs: pytest.fail("unverified artifact was deserialized"),
+    )
+    inference_ml2.load_models.cache_clear()
+    try:
+        with pytest.raises(ModelLoadError, match="SHA-256 mismatch"):
+            inference_ml2.load_models()
+    finally:
+        inference_ml2.load_models.cache_clear()
 
 
 @pytest.mark.parametrize(

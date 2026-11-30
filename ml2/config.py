@@ -7,6 +7,10 @@ ROOT = Path(__file__).resolve().parents[1]
 MODEL_DIR = Path(__file__).resolve().parent / "models"
 MODEL_BOBOT_PATH = MODEL_DIR / "model_bobot.joblib"
 MODEL_PAKAN_PATH = MODEL_DIR / "model_pakan.joblib"
+MODEL_SHA256 = {
+    "model_bobot.joblib": "f1a4bd7bfa73af60caf6da53ad58b61116354bae84d5b7349248c68e7ded6d9a",
+    "model_pakan.joblib": "6a58b2042545ead4541355c4e7917a64c805897cad48860e0779d7e26b363682",
+}
 
 VALID_AGES = (0, 7, 14, 21, 28, 35)
 FEATURE_ORDER = ("age_start_d", "bw_start_g", "sex_M", "interval_days")

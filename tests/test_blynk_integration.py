@@ -116,6 +116,20 @@ def test_ml2_client_only_writes_reserved_output_pins(monkeypatch):
         client.update_output("v31", 1)
 
 
+def test_published_timestamp_requires_iso8601_timezone_offset(monkeypatch):
+    client = BlynkClient(token="test-token", base_url="blynk.cloud")
+    calls = []
+    monkeypatch.setattr(
+        client, "_request", lambda endpoint, params: calls.append((endpoint, params))
+    )
+    client.update_output("v37", "2026-11-30T12:00:00+00:00")
+    assert calls == [("update", {"v37": "2026-11-30T12:00:00+00:00"})]
+    with pytest.raises(ValueError):
+        client.update_output("v37", "2026-11-30T12:00:00")
+    with pytest.raises(ValueError):
+        client.update_output("v37", "not-a-timestamp")
+
+
 @pytest.mark.parametrize(
     ("input_name", "response", "expected_status"),
     [
@@ -230,6 +244,7 @@ def test_publish_verifies_all_output_values_and_skips_unavailable_fcr():
     ).startswith("SUCCESS")
     assert "v33" not in client.writes
     assert set(client.writes).issubset({"v20", "v27", "v32", "v34", "v35", "v36", "v37"})
+    assert client.writes[-2:] == ["v35", "v37"]
 
 
 def test_negative_gain_does_not_publish_negative_adg_or_fcr():
