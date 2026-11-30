@@ -126,30 +126,18 @@ The Blynk client enforces HTTPS, a Blynk Cloud hostname, timeout, bounded retry/
 
 Automated tests are in `tests/` and use the real supplied artifacts for model inference plus mocked Blynk APIs for network behavior. The workflow runs them before inference. Tests cover artifact loading, the valid male/female and final-interval inputs, invalid ages/weights/sex, offline behavior, API errors, output pin restrictions, storage deduplication/source separation, dry-run isolation, and partial updates.
 
-| Overall status | Checks |
+| Check | Result |
 |---|---|
-| PASS | 44 validation, mocked Blynk, and storage tests; Python syntax; model hash and dependency metadata audits. |
-| FAIL | The local model-backed dry-run command was blocked before model loading when Windows Application Control denied a NumPy native DLL. This does not establish a model or code failure, and produced no prediction. |
-| SKIPPED | T01-T04 actual joblib loading and real model inference; they require the blocked native dependencies. |
-| NOT TESTED | GitHub Actions execution, live Blynk publication, ESP32 connectivity, and physical hardware. |
+| Ubuntu / Python runtime | PASS — Python 3.12.16. |
+| Pinned dependencies | PASS — NumPy 2.5.4, pandas 3.0.6, scikit-learn 1.9.1, SciPy 1.18.1, and joblib 1.6.0 installed. |
+| Original model loading and SHA-256 checks | PASS — both supplied artifacts loaded after integrity verification; no serialization-version warning. |
+| ML-2 offline tests | PASS — 50 passed, 0 failed, 0 skipped, including T01-T08 and mocked Blynk/storage cases. |
+| Dry-run, age 21 / 750 g / male | PASS — target 28 days; predicted weight 1268.1 g, feed 774.2 g/bird, ADG 74.0 g/day, and period FCR 1.49. |
+| Dry-run Blynk isolation | PASS — no Blynk client is constructed; live and demo-publish steps are skipped on the push workflow. |
+| Legacy analytics regression | PASS — `analytics.py`, root `requirements.txt`, the existing analytics workflow, and existing historical data are unchanged. Only the new `data/ml2/` files are added. |
+| Live Blynk, ESP32, dashboard read-back, and physical hardware | NOT TESTED — offline validation does not establish live or hardware behavior. |
 
-| Check | Status in this implementation session | Evidence / limitation |
-|---|---|---|
-| Supplied model hashes match deployment package and attachments | PASS | Both model SHA-256 values were compared; files were copied from the package without modification. |
-| Serialized scikit-learn version | PASS (metadata inspection) | Both original artifacts contain version `1.9.1`; Python 3.12.3 is recorded in the supplied notebook. |
-| Exact pinned PyPI versions and Python 3.12 wheels | PASS (metadata inspection) | Confirmed package availability, `Requires-Python`, and Linux CPython 3.12 wheels. |
-| T01 model loading; T02-T04 real male/female/final-interval inference | SKIPPED | Python 3.12.10 and pinned wheels installed, but Windows Application Control blocked NumPy/Pandas native DLLs in the temporary venv during import. |
-| T05-T08 invalid age/weight/sex validation | PASS | Dependency-light validation tests passed, including age 3, 102.06 g at day 21, non-finite numbers, zero/negative weight, and unknown sex. |
-| T09-T12 mocked offline/API/storage/output-pin tests | PASS | Mocked Blynk and storage tests passed without credentials or network calls. |
-| T14 dry-run isolation | PASS | Test confirms the dry-run path does not construct a Blynk client; full model-backed dry-run remains unverified. |
-| T15 partial API update | PASS | Mocked partial write reports `PARTIAL UPDATE`, never `SUCCESS`. |
-| T13 regression of existing analytics/workflow/history | PASS (change-scope audit) | `analytics.py`, its workflow, root requirements, and existing `data/` files were not edited. |
-| GitHub Actions dry-run workflow | NOT TESTED | Workflow is added but has not been dispatched. |
-| Live Blynk, ESP32, dashboard read-back, or hardware tests | NOT TESTED | No credentials or live hardware test was performed. |
-
-Before calling the deployment live-ready, run the workflow so it verifies model deserialization and executes all offline tests. Full deployment completion additionally requires the manual live Blynk verification above.
-
-The local run passed 44 validation, mocked Blynk integration, and storage tests. A full model-backed test/dry-run was attempted, but the installed Windows Application Control policy blocked native NumPy/Pandas DLLs; this is an environment execution restriction, not evidence that the serialized models loaded successfully. No policy workaround was attempted. The GitHub Actions Linux runner is configured to perform that required load and inference check.
+The GitHub Actions dry-run is successful, but live deployment remains subject to the manual Blynk test above. The Windows-local model-backed run was not used because the local Python/native-library environment is unavailable; the Ubuntu Actions run performed the required model load and inference instead.
 
 ## Troubleshooting
 
