@@ -1,0 +1,1 @@
+prediction_id,timestamp,source,age_start_days,age_target_days,sex,weight_input_g,weight_predicted_g,feed_predicted_g_per_bird,interval_days,weight_gain_g,adg_predicted_g_per_day,fcr_period_predicted,model_version,inference_status,publication_status,warnings
