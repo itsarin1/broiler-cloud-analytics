@@ -1,0 +1,9 @@
+target,model,MAE,RMSE,R2
+bw_end_g,Baseline rata-rata (umur+jenis kelamin),26.596,36.216,0.997
+bw_end_g,Linear Regression,58.021,64.966,0.991
+bw_end_g,Random Forest,85.241,133.38,0.964
+bw_end_g,Gradient Boosting,28.339,42.754,0.996
+feed_period_g_per_bird,Baseline rata-rata (umur+jenis kelamin),68.667,90.505,0.888
+feed_period_g_per_bird,Linear Regression,72.284,89.883,0.889
+feed_period_g_per_bird,Random Forest,72.844,85.542,0.9
+feed_period_g_per_bird,Gradient Boosting,60.865,84.616,0.902

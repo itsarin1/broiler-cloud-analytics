@@ -1,0 +1,171 @@
+name: ML-2 Broiler Growth and Feed Prediction
+
+on:
+  push:
+    branches:
+      - aisyahmursalaat-ml2-cloud-deployment
+    paths:
+      - .github/workflows/ml2.yml
+      - ml2/**
+      - tests/**
+  workflow_dispatch:
+    inputs:
+      execution_mode:
+        description: Inference mode
+        type: choice
+        options:
+          - dry-run
+          - live
+          - demo-simulation
+        default: dry-run
+        required: true
+      age_days:
+        description: Simulation age (ignored in live mode)
+        type: string
+        default: "21"
+        required: true
+      weight_g:
+        description: Simulation weight in grams (ignored in live mode)
+        type: string
+        default: "750"
+        required: true
+      sex:
+        description: Simulation sex, 0/F or 1/M (ignored in live mode)
+        type: choice
+        options:
+          - M
+          - F
+        default: M
+        required: true
+      confirm_input_fresh:
+        description: Confirm live V3, V22, and V31 values were manually refreshed
+        type: boolean
+        default: false
+        required: true
+      publish_demo:
+        description: Explicitly allow a simulation to write ML-2 Blynk outputs
+        type: boolean
+        default: false
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: kandang-analytics
+  cancel-in-progress: false
+
+jobs:
+  predict:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: ml2/requirements*.txt
+      - name: Install inference dependencies
+        run: python -m pip install -r ml2/requirements.txt -r ml2/requirements-test.txt
+      - name: Verify original model files and environment
+        run: python -m ml2.inference_ml2
+      - name: Run offline tests
+        run: python -m pytest -q
+      - name: Run dry-run inference
+        if: github.event_name == 'push' || inputs.execution_mode == 'dry-run'
+        env:
+          ML2_MODEL_VERSION: ${{ vars.ML2_MODEL_VERSION }}
+        run: >-
+          python -m ml2.blynk_ml2
+          --mode dry-run
+          --age "${{ inputs.age_days || '21' }}"
+          --bw "${{ inputs.weight_g || '750' }}"
+          --sex "${{ inputs.sex || 'M' }}"
+      - name: Run live inference
+        if: github.event_name == 'workflow_dispatch' && inputs.execution_mode == 'live'
+        env:
+          BLYNK_TOKEN: ${{ secrets.BLYNK_TOKEN }}
+          BLYNK_BASE_URL: ${{ vars.BLYNK_BASE_URL }}
+          ML2_MODEL_VERSION: ${{ vars.ML2_MODEL_VERSION }}
+        run: |
+          if [ "${{ inputs.confirm_input_fresh }}" != "true" ]; then
+            echo "Live inference requires explicit confirmation that V3, V22, and V31 are fresh."
+            exit 1
+          fi
+          python -m ml2.blynk_ml2 --mode live --confirm-input-fresh
+      - name: Run isolated demo simulation
+        if: github.event_name == 'workflow_dispatch' && inputs.execution_mode == 'demo-simulation' && inputs.publish_demo != true
+        env:
+          ML2_MODEL_VERSION: ${{ vars.ML2_MODEL_VERSION }}
+        run: >-
+          python -m ml2.blynk_ml2
+          --mode demo-simulation
+          --age "${{ inputs.age_days }}"
+          --bw "${{ inputs.weight_g }}"
+          --sex "${{ inputs.sex }}"
+      - name: Publish explicitly authorized demo simulation
+        if: github.event_name == 'workflow_dispatch' && inputs.execution_mode == 'demo-simulation' && inputs.publish_demo == true
+        env:
+          BLYNK_TOKEN: ${{ secrets.BLYNK_TOKEN }}
+          BLYNK_BASE_URL: ${{ vars.BLYNK_BASE_URL }}
+          ML2_DEMO_PUBLISH_ENABLED: ${{ vars.ML2_DEMO_PUBLISH_ENABLED }}
+          ML2_MODEL_VERSION: ${{ vars.ML2_MODEL_VERSION }}
+        run: >-
+          python -m ml2.blynk_ml2
+          --mode demo-simulation
+          --age "${{ inputs.age_days }}"
+          --bw "${{ inputs.weight_g }}"
+          --sex "${{ inputs.sex }}"
+          --publish-demo
+      - name: Write workflow summary
+        if: always()
+        env:
+          EXECUTION_MODE: ${{ inputs.execution_mode || 'dry-run' }}
+        run: python -m ml2.summary
+      - name: Upload ML-2 history and execution logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ml2-${{ github.run_id }}-${{ github.run_attempt }}
+          path: data/ml2/
+          if-no-files-found: warn
+          retention-days: 90
+
+  persist-live-history:
+    needs: predict
+    if: >-
+      needs.predict.result == 'success' &&
+      github.event_name == 'workflow_dispatch' &&
+      inputs.execution_mode == 'live' &&
+      vars.ML2_HISTORY_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Download inference history
+        uses: actions/download-artifact@v4
+        with:
+          name: ml2-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ml2-artifact
+      - name: Install storage dependencies
+        run: python -m pip install -r ml2/requirements.txt
+      - name: Merge new live records without replacing repository history
+        run: python -m ml2.storage --merge-live ml2-artifact --target data/ml2
+      - name: Commit live ML-2 history
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add data/ml2/predictions.csv data/ml2/latest_prediction.json data/ml2/execution_log.csv
+          if ! git diff --cached --quiet; then
+            git commit -m 'Persist live ML-2 prediction history'
+            git push
+          fi
