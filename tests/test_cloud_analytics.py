@@ -573,6 +573,12 @@ def test_workflow_never_assigns_live_secret_to_schedule_or_dry_run(tmp_path):
     assert "repository_dispatch" not in text
     assert "V19" not in text
     assert "BLYNK_TOKEN:" in text
+    dry_run_step = text.split("Offline dry-run after validation", 1)[1].split(
+        "\n      - name:", 1
+    )[0]
+    assert "--mode dry-run" in dry_run_step
+    assert "BLYNK_TOKEN" not in dry_run_step
+    assert "RUNNER_TEMP/cloud-analytics" in dry_run_step
     integration_step = text.split(
         "Run manually authorized prototype integration", 1
     )[1].split("\n      - name:", 1)[0]

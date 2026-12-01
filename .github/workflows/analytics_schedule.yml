@@ -86,11 +86,11 @@ jobs:
         run: |
           set -o pipefail
           python analytics.py --mode dry-run --data-root "$RUNNER_TEMP/cloud-analytics" | tee -a "$GITHUB_STEP_SUMMARY"
-      - name: Manual offline dry-run
-        if: github.event_name == 'workflow_dispatch' && inputs.execution_mode == 'dry-run'
+      - name: Offline dry-run after validation
+        if: github.event_name != 'schedule' && (github.event_name != 'workflow_dispatch' || inputs.execution_mode == 'dry-run')
         run: |
           set -o pipefail
-          python analytics.py --mode dry-run --data-root data/cloud_analytics | tee -a "$GITHUB_STEP_SUMMARY"
+          python analytics.py --mode dry-run --data-root "$RUNNER_TEMP/cloud-analytics" | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Run manually authorized prototype integration
         if: github.event_name == 'workflow_dispatch' && inputs.execution_mode == 'integration-test'
         env:
@@ -131,12 +131,12 @@ jobs:
             echo "- Live mode is fail-closed until reliable source measurement timestamps exist."
             echo "- No actuator, ML-1, or ML-2 datastream is written."
           } >> "$GITHUB_STEP_SUMMARY"
-      - name: Upload manual dry-run history
-        if: always() && github.event_name == 'workflow_dispatch' && inputs.execution_mode == 'dry-run'
+      - name: Upload offline dry-run history
+        if: always() && github.event_name != 'schedule' && (github.event_name != 'workflow_dispatch' || inputs.execution_mode == 'dry-run')
         uses: actions/upload-artifact@v4
         with:
-          name: cloud-analytics-dry-run-${{ github.run_id }}-${{ github.run_attempt }}
-          path: data/cloud_analytics/dry_run/
+          name: cloud-analytics-offline-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/cloud-analytics/dry_run/
           if-no-files-found: warn
           retention-days: 30
       - name: Upload isolated prototype history
