@@ -552,11 +552,50 @@ def test_prototype_artifact_merge_is_idempotent(tmp_path):
     record["publication_status"] = "PUBLISHED"
     source.append_observation(record)
     source.save_state(state)
+    assert not source.daily.exists()
     target = tmp_path / "repo"
     assert analytics.merge_prototype_artifact(source_root / "prototype", target) == 1
     assert analytics.merge_prototype_artifact(source_root / "prototype", target) == 0
-    with (target / "prototype" / "observations.csv").open(newline="", encoding="utf-8") as f:
+    target_store = analytics.HistoryStore(target, "prototype", "integration-test")
+    with target_store.observations.open(newline="", encoding="utf-8") as f:
         assert len(list(csv.DictReader(f))) == 1
+    assert target_store.load_state()["last_record_id"] == record["record_id"]
+
+
+def test_prototype_merge_allows_missing_daily_and_state_and_repeated_merge(tmp_path):
+    source = analytics.HistoryStore(tmp_path / "artifact", "prototype", "integration-test")
+    source.append_observation(
+        {
+            "record_id": "recovered-prototype-record",
+            "source": "prototype",
+            "execution_mode": "integration-test",
+            "execution_status": "PROTOTYPE / TEST",
+            "measurement_timestamp": "",
+            "processing_timestamp": NOW.isoformat(),
+            "timestamp_basis": "manual_confirmation_processing_proxy",
+            "inputs": sample_values(),
+            "outputs": {"v16": 74.5},
+            "units": {"v16": "index"},
+            "configuration": {},
+            "validity": {"thi": "VALID"},
+            "publication_status": "PUBLISHED",
+        }
+    )
+    assert not source.daily.exists()
+    assert not source.state_path.exists()
+
+    target = tmp_path / "repo"
+    assert analytics.merge_prototype_artifact(source.directory, target) == 1
+    assert analytics.merge_prototype_artifact(source.directory, target) == 0
+
+    recovered = analytics.HistoryStore(target, "prototype", "integration-test")
+    with recovered.observations.open(newline="", encoding="utf-8") as f:
+        rows = list(csv.DictReader(f))
+    assert len(rows) == 1
+    assert json.loads(rows[0]["outputs_json"]) == {"v16": 74.5}
+    assert rows[0]["publication_status"] == "PUBLISHED"
+    assert not recovered.daily.exists()
+    assert not recovered.state_path.exists()
 
 
 def test_workflow_disables_schedule_and_keeps_offline_and_authorized_modes(tmp_path):
@@ -589,3 +628,12 @@ def test_workflow_disables_schedule_and_keeps_offline_and_authorized_modes(tmp_p
     assert "CONFIRM_INPUTS_FRESH" in shell_script
     assert "AUTHORIZE_OUTPUT_PUBLISH" in shell_script
     assert "data/cloud_analytics/prototype/" in text
+    persist_step = text.split(
+        "Commit prototype history without force-pushing", 1
+    )[1]
+    assert 'if [ -f "$history_file" ]; then' in persist_step
+    assert 'git add -- "$history_file"' in persist_step
+    assert "data/cloud_analytics/prototype/observations.csv" in persist_step
+    assert "data/cloud_analytics/prototype/daily_summary.csv" in persist_step
+    assert "data/cloud_analytics/prototype/state.json" in persist_step
+    assert "git add data/cloud_analytics/prototype/daily_summary.csv" not in persist_step

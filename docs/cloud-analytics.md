@@ -147,14 +147,18 @@ Each source directory has:
   execution status, processing time, timestamp basis, input JSON, output JSON,
   units JSON, validity JSON, configuration JSON (feed-target provenance, sampling
   contract, and operator confirmations), and publication status.
-* `daily_summary.csv`: Asia/Jakarta date, source/mode, nullable daily disappearance,
-  validity status, and processing timestamp.
-* `state.json`: source-local inventory/performance baselines, updated atomically.
+* `daily_summary.csv` (optional until a daily rollover): Asia/Jakarta date,
+  source/mode, nullable daily disappearance, validity status, and processing
+  timestamp.
+* `state.json` (optional until initialized): source-local inventory/performance
+  baselines, updated atomically.
 * `latest_run.json`: the complete latest execution record, including validated
   inputs, outputs, timestamps, status, configuration, and publication result.
 
 CSV schemas are checked before append. Record IDs deduplicate replays; daily dates
-are idempotent. State is not initialized with a valid zero consumption value.
+are idempotent. History persistence stages only allow-listed files that exist;
+missing daily summaries or state are not fabricated. State is not initialized with
+a valid zero consumption value.
 Concurrent history commits share the `kandang-analytics` Actions concurrency group;
 the prototype persistence job stages only its three designated history files and
 uses non-force push/rebase retries.

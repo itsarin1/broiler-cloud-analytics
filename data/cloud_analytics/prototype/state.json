@@ -1,0 +1,12 @@
+{
+  "daily_date": "2026-12-01",
+  "last_feed_inventory_g": 185.65,
+  "daily_disappearance_g": null,
+  "cumulative_disappearance_g": null,
+  "last_feed_observation_timestamp": "2026-12-01T06:08:09.343856+00:00",
+  "performance_baseline": null,
+  "performance_last": null,
+  "feed_tracking_valid": true,
+  "state_updated_at": "2026-12-01T06:08:09.343856+00:00",
+  "last_record_id": "7eae955d11566b2c7bdbbba241932df5d570ebedf1efad2a8ac9379eae7a6913"
+}
