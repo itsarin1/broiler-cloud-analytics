@@ -11,7 +11,7 @@ ESP32 / manual Blynk inputs
         -> V20, V27, V32-V37 and file-based history
 ```
 
-The existing five-minute Cloud Analytics workflow, its `analytics.py`, root `requirements.txt`, and its historical data are retained separately. The new ML-2 workflow is manual-dispatch only; no automatic schedule is configured.
+Cloud Analytics remains a separate Blynk/GitHub Actions path. Its five-minute schedule is offline dry-run only; live Cloud Analytics currently fails closed because Blynk pin reads do not provide reliable source timestamps. Legacy history files are preserved but invalid all-zero records are excluded. Cloud Analytics never writes V19 or actuator pins. See [`docs/cloud-analytics.md`](../docs/cloud-analytics.md) for its ownership table, formulas, data provenance, and test boundaries. The ML-2 model artifacts, pin ownership, dependency pins, and validated inference behavior remain unchanged.
 
 ## Model, source data, and limitations
 
@@ -64,7 +64,7 @@ python -m pip install -r ml2\requirements.txt -r ml2\requirements-test.txt
 python -m ml2.inference_ml2
 ```
 
-`ml2/requirements.txt` pins the package versions recorded by the supplied ML-2 requirements: NumPy 2.5.4, pandas 3.0.6, scikit-learn 1.9.1, SciPy 1.18.1, and joblib 1.6.0. The supplied notebook reports Python 3.12.3, and the original model bytes contain scikit-learn 1.9.1 serialization metadata. PyPI metadata and Linux CPython 3.12 wheels were checked for these exact versions; NumPy and SciPy require Python 3.12. Matplotlib is omitted because inference does not use it. The pre-existing root `requirements.txt` is not overwritten.
+`ml2/requirements.txt` pins the package versions recorded by the supplied ML-2 requirements: NumPy 2.5.4, pandas 3.0.6, scikit-learn 1.9.1, SciPy 1.18.1, and joblib 1.6.0. The supplied notebook reports Python 3.12.3, and the original model bytes contain scikit-learn 1.9.1 serialization metadata. PyPI metadata and Linux CPython 3.12 wheels were checked for these exact versions; NumPy and SciPy require Python 3.12. Matplotlib is omitted because inference does not use it. Root Cloud Analytics now uses only the Python standard library; ML-2 dependencies remain isolated in `ml2/requirements.txt`.
 
 Model files are trusted project assets because joblib/pickle loading can execute code. Before deserialization, `load_models()` verifies each artifact against the protected repository-variable SHA-256 values in GitHub Actions, then deserializes those same verified bytes. Actions fails closed if either digest variable is missing. Local runs use the matching hashes pinned in `ml2/config.py`. Model digest changes must be reviewed together with the artifact; do not approve unreviewed model uploads or digest changes. The loader also rejects missing artifacts, incompatible package versions, `InconsistentVersionWarning`, a changed estimator/target, or an unexpected feature order. No retraining or fallback/dummy model is used.
 
