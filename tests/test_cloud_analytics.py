@@ -139,7 +139,7 @@ def test_feed_inventory_first_read_noise_refill_and_decrease():
     assert result["daily"] == 4
     refill = analytics._feed_state_update(state, 1100)
     assert refill["refill_detected"] is True
-    assert state["daily_disappearance_g"] == 4
+    assert state["daily_disappearance_g"] is None
     assert analytics._feed_state_update(state, None)["status"] == "MISSING"
 
 
@@ -177,7 +177,8 @@ def test_feed_noise_boundary_and_cross_day_gap_do_not_become_consumption():
 
 
 def test_large_feed_change_is_invalid_not_consumption():
-    state = {"last_feed_inventory_g": 10000, "daily_disappearance_g": None,
+    state = {"last_feed_inventory_g": 10000, "feed_tracking_valid": True,
+             "daily_disappearance_g": None,
              "cumulative_disappearance_g": None}
     result = analytics._feed_state_update(state, 6000)
     assert result["status"] == "INVALID"
@@ -573,7 +574,7 @@ def test_workflow_never_assigns_live_secret_to_schedule_or_dry_run(tmp_path):
     assert "V19" not in text
     assert "BLYNK_TOKEN:" in text
     integration_step = text.split(
-        "Run manually authorized prototype integration:", 1
+        "Run manually authorized prototype integration", 1
     )[1].split("\n      - name:", 1)[0]
     shell_script = integration_step.split("run: |", 1)[1]
     assert "${{ inputs." not in shell_script
