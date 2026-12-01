@@ -22,6 +22,7 @@ def _at(minutes_before):
         ("stable", [(20, 25), (10, 25), (0, 25)], 25.0, "VALID"),
         ("increasing", [(20, 20), (10, 22), (0, 24)], 30.0, "VALID"),
         ("decreasing", [(20, 30), (10, 28), (0, 26)], 20.0, "VALID"),
+        ("out-of-order observations", [(0, 24), (20, 20), (10, 22)], 30.0, "VALID"),
         ("irregular intervals", [(30, 20), (10, 22), (0, 23)], 26.0, "VALID"),
         ("insufficient observations", [(20, 20), (0, 22)], None, "INSUFFICIENT DATA"),
         ("span below ten minutes", [(5, 20), (2, 21), (0, 22)], None, "INSUFFICIENT DATA"),
