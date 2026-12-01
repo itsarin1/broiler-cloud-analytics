@@ -304,7 +304,15 @@ def execute(
             status += " | FCR NOT AVAILABLE; V33 UNCHANGED"
 
         if client is not None:
-            publish_prediction(client, result, status, timestamp)
+            try:
+                publish_prediction(client, result, status, timestamp)
+            except PublicationError as exc:
+                if mode != "integration-test":
+                    partial_record = _result_record(
+                        result, source, timestamp, inference_status, exc.status
+                    )
+                    record_prediction(partial_record, history)
+                raise
             publication_completed = True
             if mode == "integration-test":
                 publication_status = "PUBLISHED"
