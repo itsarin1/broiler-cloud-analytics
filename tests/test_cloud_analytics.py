@@ -1,0 +1,591 @@
+import csv
+import json
+from datetime import datetime, timedelta, timezone
+
+import pytest
+
+import cloud_analytics as analytics
+
+UTC = timezone.utc
+NOW = datetime(2026, 12, 1, 5, 0, tzinfo=UTC)
+
+
+def sample_values(**overrides):
+    values = {
+        "temperature_c": 25,
+        "relative_humidity_pct": 60,
+        "mq2_raw_adc": 400,
+        "weight_g": 750,
+        "feed_inventory_g": 1000,
+        "mortality_count": 0,
+        "age_days": 21,
+        "initial_population": 100,
+    }
+    values.update(overrides)
+    return values
+
+
+def test_thi_formula_and_invalid_inputs():
+    assert analytics.calculate_thi(25, 60) == 72.76
+    assert analytics.calculate_thi(0, 0) is None
+    assert analytics.calculate_thi(float("nan"), 50) is None
+
+
+def test_forecast_uses_sorted_recent_samples_and_thirty_minute_horizon():
+    samples = [
+        {"timestamp": (NOW - timedelta(minutes=10)).isoformat(), "temperature_c": 20},
+        {"timestamp": (NOW - timedelta(minutes=5)).isoformat(), "temperature_c": 21},
+        {"timestamp": NOW.isoformat(), "temperature_c": 22},
+    ]
+    assert analytics.predict_temperature(samples, NOW) == (28.0, "VALID")
+
+
+def test_forecast_handles_out_of_order_and_duplicate_timestamps():
+    samples = [
+        {"timestamp": NOW.isoformat(), "temperature_c": 22},
+        {"timestamp": (NOW - timedelta(minutes=10)).isoformat(), "temperature_c": 20},
+        {"timestamp": (NOW - timedelta(minutes=5)).isoformat(), "temperature_c": 99},
+        {"timestamp": (NOW - timedelta(minutes=5)).isoformat(), "temperature_c": 21},
+    ]
+    assert analytics.predict_temperature(samples, NOW) == (28.0, "VALID")
+
+
+@pytest.mark.parametrize(
+    "samples,expected",
+    [
+        ([{"timestamp": NOW.isoformat(), "temperature_c": 20}], "INSUFFICIENT DATA"),
+        (
+            [
+                {"timestamp": (NOW - timedelta(minutes=5)).isoformat(), "temperature_c": 20},
+                {"timestamp": NOW.isoformat(), "temperature_c": 21},
+            ],
+            "INSUFFICIENT DATA",
+        ),
+        (
+            [
+                {
+                    "timestamp": (NOW - timedelta(minutes=20)).isoformat(),
+                    "temperature_c": 20,
+                },
+                {
+                    "timestamp": (NOW - timedelta(minutes=15)).isoformat(),
+                    "temperature_c": 21,
+                },
+                {
+                    "timestamp": (NOW - timedelta(minutes=12)).isoformat(),
+                    "temperature_c": 22,
+                },
+            ],
+            "STALE",
+        ),
+        (
+            [
+                {"timestamp": "2026-12-01T04:50:00", "temperature_c": 20},
+                {"timestamp": (NOW - timedelta(minutes=5)).isoformat(), "temperature_c": 21},
+                {"timestamp": NOW.isoformat(), "temperature_c": 22},
+            ],
+            "INSUFFICIENT DATA",
+        ),
+    ],
+)
+def test_forecast_reports_insufficient_stale_and_naive_time(samples, expected):
+    assert analytics.predict_temperature(samples, NOW)[1] == expected
+
+
+def test_forecast_rejects_future_and_invalid_temperature_samples():
+    samples = [
+        {"timestamp": (NOW - timedelta(minutes=10)).isoformat(), "temperature_c": 20},
+        {"timestamp": (NOW - timedelta(minutes=5)).isoformat(), "temperature_c": 21},
+        {"timestamp": (NOW + timedelta(minutes=1)).isoformat(), "temperature_c": 22},
+    ]
+    assert analytics.predict_temperature(samples, NOW)[1] == "INSUFFICIENT DATA"
+
+
+def test_single_weight_never_becomes_representative_without_contract(tmp_path):
+    store = analytics.HistoryStore(tmp_path, "prototype", "integration-test")
+    record, outputs, _, _ = analytics.process_snapshot(
+        sample_values(),
+        mode="integration-test",
+        store=store,
+        processing_timestamp=NOW,
+        confirm_freshness=True,
+    )
+    assert "v10" not in outputs
+    assert record["validity"]["representative_weight"] == "INSUFFICIENT DATA"
+
+
+def test_representative_weight_requires_named_protocol_and_confirmation(tmp_path):
+    store = analytics.HistoryStore(tmp_path, "prototype", "integration-test")
+    _, outputs, _, _ = analytics.process_snapshot(
+        sample_values(),
+        mode="integration-test",
+        store=store,
+        processing_timestamp=NOW,
+        weight_contract_id=analytics.WEIGHT_SAMPLING_CONTRACT_ID,
+        confirm_representative_weight=True,
+        confirm_freshness=True,
+    )
+    assert outputs["v10"] == 750
+
+
+def test_feed_inventory_first_read_noise_refill_and_decrease():
+    state = {"last_feed_inventory_g": None, "daily_disappearance_g": None,
+             "cumulative_disappearance_g": None}
+    assert analytics._feed_state_update(state, 1000)["status"] == "INSUFFICIENT DATA"
+    assert state["daily_disappearance_g"] is None
+    assert analytics._feed_state_update(state, 998)["status"] == "INSUFFICIENT DATA"
+    result = analytics._feed_state_update(state, 996)
+    assert result["status"] == "VALID"
+    assert result["daily"] == 4
+    refill = analytics._feed_state_update(state, 1100)
+    assert refill["refill_detected"] is True
+    assert state["daily_disappearance_g"] is None
+    assert analytics._feed_state_update(state, None)["status"] == "MISSING"
+
+
+def test_valid_inventory_input_does_not_claim_consumption_on_baseline(tmp_path):
+    store = analytics.HistoryStore(tmp_path, "dry_run", "dry-run")
+    record, outputs, _, _ = analytics.process_snapshot(
+        sample_values(),
+        mode="dry-run",
+        store=store,
+        processing_timestamp=NOW,
+    )
+    assert record["validity"]["feed_inventory_g"] == "VALID"
+    assert record["validity"]["daily_feed_disappearance"] == "INSUFFICIENT DATA"
+    assert "v11" not in outputs
+
+
+def test_feed_noise_boundary_and_cross_day_gap_do_not_become_consumption():
+    state = {
+        "last_feed_inventory_g": 1000,
+        "last_feed_observation_timestamp": NOW.isoformat(),
+        "daily_disappearance_g": None,
+        "cumulative_disappearance_g": None,
+    }
+    noise = analytics._feed_state_update(
+        state, 1003, NOW + timedelta(minutes=5)
+    )
+    assert noise["status"] == "INSUFFICIENT DATA"
+    assert state["daily_disappearance_g"] is None
+
+    next_day = NOW + timedelta(days=1, minutes=5)
+    result = analytics._feed_state_update(state, 950, next_day)
+    assert result["status"] == "INSUFFICIENT DATA"
+    assert state["daily_disappearance_g"] is None
+    assert state["last_feed_inventory_g"] == 950
+
+
+def test_large_feed_change_is_invalid_not_consumption():
+    state = {"last_feed_inventory_g": 10000, "feed_tracking_valid": True,
+             "daily_disappearance_g": None,
+             "cumulative_disappearance_g": None}
+    result = analytics._feed_state_update(state, 6000)
+    assert result["status"] == "INVALID"
+    assert state["daily_disappearance_g"] is None
+
+
+@pytest.mark.parametrize(
+    "target,source,population,mortality,expected,status",
+    [
+        (120, "cited target", 100, 10, 10800, "VALID"),
+        (None, None, 100, 10, None, "INSUFFICIENT DATA"),
+        (120, "cited target", 100, None, None, "MISSING"),
+        (120, "cited target", 100, 101, None, "INVALID"),
+        (120, "", 100, 0, None, "INSUFFICIENT DATA"),
+    ],
+)
+def test_daily_feed_requirement_validates_provenance_and_flock_counts(
+    target, source, population, mortality, expected, status
+):
+    result, actual_status = analytics.calculate_daily_requirement(
+        target,
+        source,
+        population,
+        mortality,
+        age_days=21,
+        target_age_days=21,
+    )
+    assert result == expected
+    assert actual_status == status
+
+
+def test_daily_feed_target_must_match_documented_age():
+    assert analytics.calculate_daily_requirement(
+        120, "cited target", 100, 10, age_days=21, target_age_days=20
+    ) == (None, "INSUFFICIENT DATA")
+
+
+def test_feed_fulfillment_and_remaining_requirement():
+    assert analytics.calculate_fulfillment(9000, 10000) == (90.0, 1000.0, "VALID")
+    assert analytics.calculate_fulfillment(12500, 10000) == (125.0, -2500.0, "VALID")
+    assert analytics.calculate_fulfillment(None, 10000)[2] == "INSUFFICIENT DATA"
+
+
+def test_adg_fcr_and_performance_index_require_valid_positive_denominators():
+    assert analytics.calculate_adg(700, 900, 7) == 28.571
+    assert analytics.calculate_adg(900, 700, 7) is None
+    assert analytics.calculate_adg(700, 900, 0) is None
+    assert analytics.calculate_cumulative_fcr(10000, 9000) == 1.1111
+    assert analytics.calculate_cumulative_fcr(0, 9000) is None
+    assert analytics.calculate_performance_index(90, 1500, 35, 1.5) == 257.143
+    assert analytics.calculate_performance_index(90, 0, 35, 1.5) is None
+
+
+def test_actual_performance_pipeline_requires_weight_contract_and_cumulative_feed(tmp_path):
+    store = analytics.HistoryStore(tmp_path, "prototype", "integration-test")
+    outputs = []
+    for offset, weight, inventory in (
+        (0, 750, 1000),
+        (1, 760, 990),
+        (2, 770, 980),
+    ):
+        _, current_outputs, state, _ = analytics.process_snapshot(
+            sample_values(weight_g=weight, feed_inventory_g=inventory),
+            mode="integration-test",
+            store=store,
+            processing_timestamp=NOW + timedelta(hours=offset),
+            weight_contract_id=analytics.WEIGHT_SAMPLING_CONTRACT_ID,
+            confirm_representative_weight=True,
+            confirm_freshness=True,
+        )
+        outputs.append(current_outputs)
+        store.save_state(state)
+    assert "v10" in outputs[0]
+    assert "v14" not in outputs[1]
+    assert "v13" in outputs[2]
+    assert "v14" in outputs[2]
+    assert "v15" in outputs[2]
+
+
+def test_missing_invalid_and_inconsistent_inputs_are_not_zero_filled():
+    values, statuses = analytics.validate_snapshot(
+        sample_values(temperature_c=None, mq2_raw_adc=5000, mortality_count=101)
+    )
+    assert values["temperature_c"] is None
+    assert statuses["temperature_c"] == "MISSING"
+    assert statuses["mq2_raw_adc"] == "INVALID"
+    assert statuses["mortality_count"] == "INVALID"
+    assert statuses["initial_population"] == "INVALID"
+
+
+def test_measurement_freshness_requires_aware_recent_timestamp():
+    assert analytics.validate_freshness(NOW.isoformat(), NOW) == "VALID"
+    assert analytics.validate_freshness("2026-12-01T04:00:00+00:00", NOW) == "STALE"
+    assert analytics.validate_freshness("2026-12-01T04:59:00", NOW) == "MISSING"
+
+
+def test_jakarta_daily_rollover_preserves_unknown_as_blank(tmp_path):
+    store = analytics.HistoryStore(tmp_path, "prototype", "integration-test")
+    state = {"daily_date": "2026-11-30", "daily_disappearance_g": None}
+    analytics._roll_daily_state(
+        store, state, datetime(2026, 12, 1, 0, 5, tzinfo=analytics.TZ_JAKARTA).date(),
+        "prototype", "integration-test", NOW.isoformat()
+    )
+    with store.daily.open(newline="", encoding="utf-8") as source:
+        rows = list(csv.DictReader(source))
+    assert rows[0]["date"] == "2026-11-30"
+    assert rows[0]["daily_feed_disappearance_g"] == ""
+    assert rows[0]["validity_status"] == "INSUFFICIENT DATA"
+
+
+def test_history_is_source_isolated_and_does_not_import_legacy_zero_rows(tmp_path):
+    legacy = tmp_path / "log_5menit.csv"
+    legacy.write_text(
+        "timestamp,suhu,rh,amonia,thi,bobot_g\n"
+        "2026-11-20 00:00:00,0,0,0,46.4,0\n",
+        encoding="utf-8",
+    )
+    store = analytics.HistoryStore(tmp_path / "new", "prototype", "integration-test")
+    store.append_observation(
+        {
+            "record_id": "test1",
+            "source": "prototype",
+            "execution_mode": "integration-test",
+            "measurement_timestamp": None,
+            "processing_timestamp": NOW.isoformat(),
+            "timestamp_basis": "manual_confirmation_processing_proxy",
+            "inputs": sample_values(temperature_c=0),
+            "outputs": {},
+            "units": {},
+            "configuration": {},
+            "validity": {"temperature_c": "INVALID"},
+            "publication_status": "NO VALID OUTPUTS",
+        }
+    )
+    assert store.temperature_samples(allow_processing_proxy=True) == []
+    assert legacy.exists()
+    assert not (tmp_path / "new" / "actual").exists()
+
+
+def test_history_append_is_idempotent_and_state_json_is_atomic(tmp_path):
+    store = analytics.HistoryStore(tmp_path, "prototype", "integration-test")
+    row = {
+        "record_id": "same",
+        "source": "prototype",
+        "execution_mode": "integration-test",
+        "measurement_timestamp": None,
+        "processing_timestamp": NOW.isoformat(),
+        "timestamp_basis": "manual_confirmation_processing_proxy",
+        "inputs": {},
+        "outputs": {},
+        "units": {},
+        "configuration": {},
+        "validity": {},
+        "publication_status": "PUBLISHED",
+    }
+    assert store.append_observation(row) is True
+    assert store.append_observation(row) is False
+    store.save_state({"state_updated_at": NOW.isoformat(), "value": 4})
+    assert store.load_state()["value"] == 4
+
+
+def test_mocked_blynk_reads_assigned_pins_and_writes_only_analytics_outputs(monkeypatch):
+    seen = []
+
+    class Response:
+        status = 200
+
+        def __init__(self, value):
+            self.value = value
+
+        def read(self):
+            return self.value.encode()
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    def fake_open(request, timeout):
+        seen.append(request.full_url)
+        if "isHardwareConnected" in request.full_url:
+            return Response("true")
+        return Response("25")
+
+    monkeypatch.setattr(analytics, "urlopen", fake_open)
+    client = analytics.BlynkClient(
+        token="not-a-real-token", base_url="https://blynk.cloud", sleeper=lambda _: None
+    )
+    assert client.is_hardware_connected() is True
+    assert client.read_input("temperature_c") == 25
+    client.update_output("v16", 72.76)
+    assert "v0=" in seen[1]
+    assert "v16=" in seen[2]
+    for forbidden in (
+        "v3", "v5", "v6", "v7", "v8", "v9", "v18", "v19", "v20",
+        "v26", "v28", "v29", "v30", "v32", "v38", "v39", "v40", "v41",
+    ):
+        with pytest.raises(ValueError):
+            client.update_output(forbidden, 1)
+
+
+@pytest.mark.parametrize(
+    "base",
+    [
+        "http://blynk.cloud",
+        "https://evil.example",
+        "https://user:pass@blynk.cloud",
+        "https://blynk.cloud/path",
+    ],
+)
+def test_blynk_base_url_rejects_untrusted_hosts(base):
+    with pytest.raises(analytics.AnalyticsError):
+        analytics._safe_host(base)
+
+
+def test_blynk_errors_never_expose_authenticated_request_url(monkeypatch):
+    token = "secret-test-value"
+
+    def fail(request, timeout):
+        raise analytics.HTTPError(request.full_url, 401, "no", {}, None)
+
+    monkeypatch.setattr(analytics, "urlopen", fail)
+    client = analytics.BlynkClient(token=token, sleeper=lambda _: None)
+    with pytest.raises(analytics.BlynkAPIError) as error:
+        client.read_input("temperature_c")
+    assert token not in str(error.value)
+    assert "https://" not in str(error.value)
+
+
+def test_integration_mode_requires_both_authorizations_before_client_creation(tmp_path):
+    def forbidden_client():
+        pytest.fail("Blynk client was constructed before authorization")
+
+    with pytest.raises(analytics.AnalyticsError, match="freshness"):
+        analytics.execute(
+            "integration-test",
+            data_root=tmp_path,
+            client_factory=forbidden_client,
+            authorize_publish=True,
+        )
+    with pytest.raises(analytics.AnalyticsError, match="authorization"):
+        analytics.execute(
+            "integration-test",
+            data_root=tmp_path,
+            client_factory=forbidden_client,
+            confirm_freshness=True,
+        )
+
+
+def test_dry_run_never_constructs_blynk_client_and_is_separate(tmp_path):
+    def forbidden_client():
+        pytest.fail("dry-run must not construct a Blynk client")
+
+    result = analytics.execute(
+        "dry-run", data_root=tmp_path, client_factory=forbidden_client, now=NOW
+    )
+    assert result["execution_status"] == "SIMULATION / DEMO"
+    assert result["publication_status"] == "NOT PUBLISHED"
+    assert (tmp_path / "dry_run" / "observations.csv").exists()
+    latest = json.loads(
+        (tmp_path / "dry_run" / "latest_run.json").read_text(encoding="utf-8")
+    )
+    assert latest["execution_status"] == "SIMULATION / DEMO"
+    assert latest["inputs"]["temperature_c"] == 25
+    assert latest["publication_status"] == "NOT PUBLISHED"
+    assert not (tmp_path / "actual").exists()
+
+
+def test_live_mode_fails_closed_before_any_client_or_request(tmp_path):
+    def forbidden_client():
+        pytest.fail("live mode must fail before constructing a client")
+
+    with pytest.raises(analytics.AnalyticsError, match="LIVE BLOCKED"):
+        analytics.execute("live", data_root=tmp_path, client_factory=forbidden_client)
+
+
+class MockClient:
+    def __init__(self, values):
+        self.values = values
+        self.writes = []
+
+    def is_hardware_connected(self):
+        return True
+
+    def read_input(self, name):
+        return self.values.get(name)
+
+    def update_output(self, pin, value):
+        self.writes.append((pin, value))
+
+
+def test_mocked_integration_publication_is_prototype_only_and_pin_limited(tmp_path):
+    client = MockClient(sample_values())
+    result = analytics.execute(
+        "integration-test",
+        data_root=tmp_path,
+        client_factory=lambda: client,
+        now=NOW,
+        confirm_freshness=True,
+        authorize_publish=True,
+    )
+    assert result["execution_status"] == "PROTOTYPE / TEST"
+    assert result["measurement_timestamp"] is None
+    assert result["publication_status"] == "PUBLISHED"
+    assert client.writes
+    assert {pin for pin, _ in client.writes} == {"v16"}
+    assert not (tmp_path / "actual").exists()
+    assert (tmp_path / "prototype" / "observations.csv").exists()
+
+
+def test_integration_does_not_publish_when_all_outputs_are_unavailable(tmp_path):
+    client = MockClient(sample_values(temperature_c=None))
+    result = analytics.execute(
+        "integration-test",
+        data_root=tmp_path,
+        client_factory=lambda: client,
+        now=NOW,
+        confirm_freshness=True,
+        authorize_publish=True,
+    )
+    assert result["publication_status"] == "NO VALID OUTPUTS"
+    assert client.writes == []
+    assert result["validity"]["temperature_c"] == "MISSING"
+
+
+def test_offline_integration_records_missing_status_without_output_writes(tmp_path):
+    class OfflineClient(MockClient):
+        def is_hardware_connected(self):
+            return False
+
+        def read_input(self, name):
+            pytest.fail("offline device should not trigger datastream reads")
+
+    client = OfflineClient({})
+    result = analytics.execute(
+        "integration-test",
+        data_root=tmp_path,
+        client_factory=lambda: client,
+        now=NOW,
+        confirm_freshness=True,
+        authorize_publish=True,
+    )
+    assert result["publication_status"] == "DEVICE OFFLINE / NO DATA"
+    assert result["validity"]["device_connection"] == "MISSING"
+    assert client.writes == []
+    with (tmp_path / "prototype" / "observations.csv").open(
+        newline="", encoding="utf-8"
+    ) as source:
+        rows = list(csv.DictReader(source))
+    assert len(rows) == 1
+    assert json.loads(rows[0]["validity_json"])["device_connection"] == "MISSING"
+    latest = json.loads(
+        (tmp_path / "prototype" / "latest_run.json").read_text(encoding="utf-8")
+    )
+    assert latest["execution_status"] == "PROTOTYPE / TEST"
+    assert latest["measurement_timestamp"] is None
+    assert latest["publication_status"] == "DEVICE OFFLINE / NO DATA"
+
+
+def test_prototype_artifact_merge_is_idempotent(tmp_path):
+    source_root = tmp_path / "artifact"
+    source = analytics.HistoryStore(source_root, "prototype", "integration-test")
+    record, _, state, _ = analytics.process_snapshot(
+        sample_values(),
+        mode="integration-test",
+        store=source,
+        processing_timestamp=NOW,
+        confirm_freshness=True,
+    )
+    record["publication_status"] = "PUBLISHED"
+    source.append_observation(record)
+    source.save_state(state)
+    target = tmp_path / "repo"
+    assert analytics.merge_prototype_artifact(source_root / "prototype", target) == 1
+    assert analytics.merge_prototype_artifact(source_root / "prototype", target) == 0
+    with (target / "prototype" / "observations.csv").open(newline="", encoding="utf-8") as f:
+        assert len(list(csv.DictReader(f))) == 1
+
+
+def test_workflow_disables_schedule_and_keeps_offline_and_authorized_modes(tmp_path):
+    workflow = (
+        analytics.Path(__file__).resolve().parents[1]
+        / ".github"
+        / "workflows"
+        / "analytics_schedule.yml"
+    )
+    text = workflow.read_text(encoding="utf-8")
+    assert "\n  schedule:" not in text
+    assert "workflow_dispatch:" in text
+    assert "pull_request:" in text
+    assert "default: dry-run" in text
+    assert "- integration-test" in text
+    assert "repository_dispatch" not in text
+    assert "V19" not in text
+    assert "BLYNK_TOKEN:" in text
+    dry_run_step = text.split("Offline dry-run after validation", 1)[1].split(
+        "\n      - name:", 1
+    )[0]
+    assert "--mode dry-run" in dry_run_step
+    assert "BLYNK_TOKEN" not in dry_run_step
+    assert "RUNNER_TEMP/cloud-analytics" in dry_run_step
+    integration_step = text.split(
+        "Run manually authorized prototype integration", 1
+    )[1].split("\n      - name:", 1)[0]
+    shell_script = integration_step.split("run: |", 1)[1]
+    assert "${{ inputs." not in shell_script
+    assert "CONFIRM_INPUTS_FRESH" in shell_script
+    assert "AUTHORIZE_OUTPUT_PUBLISH" in shell_script
+    assert "data/cloud_analytics/prototype/" in text
