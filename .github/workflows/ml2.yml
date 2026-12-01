@@ -17,6 +17,7 @@ on:
           - dry-run
           - live
           - demo-simulation
+          - integration-test
         default: dry-run
         required: true
       age_days:
@@ -44,6 +45,16 @@ on:
         required: true
       publish_demo:
         description: Explicitly allow a simulation to write ML-2 Blynk outputs
+        type: boolean
+        default: false
+        required: true
+      confirm_prototype_inputs_fresh:
+        description: Confirm V3, V22, and V31 were manually refreshed for prototype testing
+        type: boolean
+        default: false
+        required: true
+      authorize_prototype_publish:
+        description: Explicitly authorize ML-2 output publication for prototype testing
         type: boolean
         default: false
         required: true
@@ -133,17 +144,46 @@ jobs:
           --bw "$WEIGHT_G"
           --sex "$SEX"
           --publish-demo
+      - name: Run authorized prototype integration test
+        if: github.event_name == 'workflow_dispatch' && inputs.execution_mode == 'integration-test'
+        env:
+          BLYNK_TOKEN: ${{ secrets.BLYNK_TOKEN }}
+          BLYNK_BASE_URL: ${{ vars.BLYNK_BASE_URL }}
+          ML2_MODEL_VERSION: ${{ vars.ML2_MODEL_VERSION }}
+          CONFIRM_PROTOTYPE_INPUTS_FRESH: ${{ inputs.confirm_prototype_inputs_fresh }}
+          AUTHORIZE_PROTOTYPE_PUBLISH: ${{ inputs.authorize_prototype_publish }}
+        run: |
+          if [ "$CONFIRM_PROTOTYPE_INPUTS_FRESH" != "true" ]; then
+            echo "Integration testing requires confirmation that V3, V22, and V31 were manually refreshed."
+            exit 1
+          fi
+          if [ "$AUTHORIZE_PROTOTYPE_PUBLISH" != "true" ]; then
+            echo "Integration testing requires explicit authorization to publish prototype test outputs."
+            exit 1
+          fi
+          python -m ml2.blynk_ml2 \
+            --mode integration-test \
+            --confirm-input-fresh \
+            --authorize-prototype-publish
       - name: Write workflow summary
         if: always()
         env:
           EXECUTION_MODE: ${{ inputs.execution_mode || 'dry-run' }}
         run: python -m ml2.summary
       - name: Upload ML-2 history and execution logs
-        if: always()
+        if: always() && !(github.event_name == 'workflow_dispatch' && inputs.execution_mode == 'integration-test')
         uses: actions/upload-artifact@v4
         with:
           name: ml2-${{ github.run_id }}-${{ github.run_attempt }}
           path: data/ml2/
+          if-no-files-found: warn
+          retention-days: 90
+      - name: Upload isolated prototype integration results
+        if: always() && github.event_name == 'workflow_dispatch' && inputs.execution_mode == 'integration-test'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ml2-integration-test-${{ github.run_id }}-${{ github.run_attempt }}
+          path: data/ml2/integration_test/
           if-no-files-found: warn
           retention-days: 90
 

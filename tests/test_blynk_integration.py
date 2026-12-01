@@ -1,3 +1,4 @@
+import csv
 import json
 from types import SimpleNamespace
 from urllib.error import HTTPError
@@ -12,6 +13,7 @@ from ml2.blynk_api import (
     normalize_base_url,
 )
 from ml2.blynk_ml2 import ExecutionError, PublicationError, execute, publish_prediction
+from ml2.errors import InputValidationError
 
 
 class FakeResponse:
@@ -68,6 +70,26 @@ def test_blynk_request_uses_https_and_parses_api_values(monkeypatch):
     assert captured[0][0].full_url.startswith("https://blynk.cloud/")
     assert captured[0][1] == 15
     assert "test-token" not in repr(BlynkAPIError("get", "sanitized"))
+
+
+def test_blynk_reads_ml2_inputs_from_v3_v22_and_v31(monkeypatch):
+    calls = []
+    responses = iter(('["691.2"]', '["21"]', '["1"]'))
+    client = BlynkClient(token="test-token", base_url="blynk.cloud")
+
+    def fake_request(endpoint, params):
+        calls.append((endpoint, params))
+        return next(responses)
+
+    monkeypatch.setattr(client, "_request", fake_request)
+    assert client.read_input("weight_g") == 691.2
+    assert client.read_input("age_days") == 21
+    assert client.read_input("sex") == 1
+    assert calls == [
+        ("get", {"v3": ""}),
+        ("get", {"v22": ""}),
+        ("get", {"v31": ""}),
+    ]
 
 
 def test_api_failure_does_not_expose_token(monkeypatch):
@@ -247,6 +269,75 @@ def test_publish_verifies_all_output_values_and_skips_unavailable_fcr():
     assert client.writes[-2:] == ["v35", "v37"]
 
 
+def test_v37_is_the_last_output_attempt_even_when_its_update_fails():
+    class TimestampFailureClient:
+        def __init__(self):
+            self.writes = []
+            self.values = {}
+
+        def update_output(self, pin, value):
+            self.writes.append(pin)
+            if pin == "v37":
+                raise BlynkAPIError("update", "simulated timestamp update failure")
+            self.values[pin] = value
+
+        def read_output(self, pin):
+            return self.values[pin]
+
+    client = TimestampFailureClient()
+    with pytest.raises(PublicationError) as error:
+        publish_prediction(
+            client,
+            valid_prediction(),
+            "PROTOTYPE / TEST",
+            "2026-12-01T04:00:00+00:00",
+        )
+    assert error.value.status == "PARTIAL UPDATE"
+    assert client.writes[-2:] == ["v35", "v37"]
+
+
+def test_integration_mode_keeps_v37_last_after_timestamp_api_failure(tmp_path):
+    class TimestampFailureClient:
+        def __init__(self):
+            self.writes = []
+            self.values = {}
+
+        def is_hardware_connected(self):
+            return True
+
+        def read_input(self, name):
+            return {"weight_g": 691.2, "age_days": 21, "sex": 1}[name]
+
+        def update_output(self, pin, value):
+            self.writes.append(pin)
+            if pin == "v37":
+                raise BlynkAPIError("update", "simulated timestamp update failure")
+            self.values[pin] = value
+
+        def read_output(self, pin):
+            return self.values[pin]
+
+    client = TimestampFailureClient()
+    with pytest.raises(PublicationError) as error:
+        execute(
+            _integration_args(),
+            client_factory=lambda: client,
+            predictor=valid_prediction,
+            data_root=tmp_path / "history",
+        )
+    assert error.value.status == "PARTIAL UPDATE"
+    assert client.writes[-2:] == ["v35", "v37"]
+    result = json.loads(
+        (
+            tmp_path
+            / "history"
+            / "integration_test"
+            / "latest_integration_test.json"
+        ).read_text()
+    )
+    assert result["publication_status"] == "PARTIAL UPDATE"
+
+
 def test_negative_gain_does_not_publish_negative_adg_or_fcr():
     result = valid_prediction()
     result["weight_predicted_g"] = 700.0
@@ -260,3 +351,189 @@ def test_negative_gain_does_not_publish_negative_adg_or_fcr():
     )
     assert "v32" not in values
     assert "v33" not in values
+
+
+def _integration_args(**overrides):
+    values = {
+        "mode": "integration-test",
+        "confirm_input_fresh": True,
+        "authorize_prototype_publish": True,
+        "publish_demo": False,
+        "age": None,
+        "bw": None,
+        "sex": None,
+    }
+    values.update(overrides)
+    return SimpleNamespace(**values)
+
+
+def test_prototype_integration_reads_inputs_publishes_reserved_outputs_and_isolates_history(
+    tmp_path,
+):
+    class PrototypeClient:
+        def __init__(self):
+            self.values = {}
+            self.read_inputs = []
+            self.writes = []
+
+        def is_hardware_connected(self):
+            return True
+
+        def read_input(self, name):
+            self.read_inputs.append(name)
+            return {"weight_g": 691.2, "age_days": 21, "sex": 1}[name]
+
+        def update_output(self, pin, value):
+            self.writes.append((pin, value))
+            self.values[pin] = value
+
+        def read_output(self, pin):
+            return self.values[pin]
+
+    client = PrototypeClient()
+
+    def predict(age, weight, sex):
+        assert (age, weight, sex) == (21, 691.2, 1)
+        result = valid_prediction()
+        result["weight_input_g"] = weight
+        result["weight_gain_g"] = result["weight_predicted_g"] - weight
+        result["adg_predicted_g_per_day"] = round(
+            result["weight_gain_g"] / result["interval_days"], 1
+        )
+        result["fcr_period_predicted"] = round(
+            result["feed_predicted_g_per_bird"] / result["weight_gain_g"], 2
+        )
+        return result
+
+    data_root = tmp_path / "data" / "ml2"
+    record = execute(
+        _integration_args(),
+        client_factory=lambda: client,
+        predictor=predict,
+        data_root=data_root,
+    )
+
+    assert client.read_inputs == ["weight_g", "age_days", "sex"]
+    assert {pin for pin, _ in client.writes} == {
+        "v20",
+        "v27",
+        "v32",
+        "v33",
+        "v34",
+        "v35",
+        "v36",
+        "v37",
+    }
+    assert client.writes[-2:] == [
+        ("v35", "PROTOTYPE / TEST"),
+        ("v37", record["timestamp"]),
+    ]
+    assert record["publication_status"] == "PUBLISHED"
+    assert record["age_input_days"] == 21
+    assert record["weight_input_g"] == 691.2
+    assert record["sex_input"] == 1
+    assert not (data_root / "predictions.csv").exists()
+    assert not (data_root / "latest_prediction.json").exists()
+    assert not (data_root / "execution_log.csv").exists()
+
+    history = data_root / "integration_test"
+    with (history / "integration_test_results.csv").open(newline="", encoding="utf-8") as file:
+        rows = list(csv.DictReader(file))
+    assert len(rows) == 1
+    assert rows[0]["execution_status"] == "SUCCESS"
+    assert rows[0]["publication_status"] == "PUBLISHED"
+    saved = json.loads((history / "latest_integration_test.json").read_text())
+    assert saved["weight_input_g"] == 691.2
+    assert saved["weight_predicted_g"] == record["weight_predicted_g"]
+    assert saved["timestamp"] == record["timestamp"]
+
+
+@pytest.mark.parametrize(
+    ("flag", "status"),
+    [
+        ("confirm_input_fresh", "INPUT FRESHNESS CONFIRMATION REQUIRED"),
+        ("authorize_prototype_publish", "PROTOTYPE PUBLICATION NOT AUTHORIZED"),
+    ],
+)
+def test_prototype_integration_requires_both_authorizations(
+    tmp_path, flag, status
+):
+    client_factory = Mock(side_effect=AssertionError("unauthorized test made a client"))
+    args = _integration_args(**{flag: False})
+    with pytest.raises(ExecutionError) as error:
+        execute(
+            args,
+            client_factory=client_factory,
+            predictor=Mock(),
+            data_root=tmp_path / "history",
+        )
+    assert error.value.status == status
+    client_factory.assert_not_called()
+    result = json.loads(
+        (
+            tmp_path
+            / "history"
+            / "integration_test"
+            / "latest_integration_test.json"
+        ).read_text()
+    )
+    assert result["execution_status"] == status
+    assert result["publication_status"] == "FAILED"
+
+
+def test_prototype_integration_invalid_blynk_input_skips_model_prediction(
+    tmp_path,
+):
+    client = Mock()
+    client.is_hardware_connected.return_value = True
+    def read_input(name):
+        if name == "sex":
+            raise BlynkInputError("sex", "sex datastream must be 0 or 1")
+        return {"weight_g": 691.2, "age_days": 21}[name]
+
+    client.read_input.side_effect = read_input
+    predictor = Mock(side_effect=AssertionError("invalid input must not infer"))
+    with pytest.raises(BlynkInputError):
+        execute(
+            _integration_args(),
+            client_factory=lambda: client,
+            predictor=predictor,
+            data_root=tmp_path / "history",
+        )
+    predictor.assert_not_called()
+    client.update_output.assert_called_once_with("v35", "INVALID SEX")
+    result = json.loads(
+        (
+            tmp_path
+            / "history"
+            / "integration_test"
+            / "latest_integration_test.json"
+        ).read_text()
+    )
+    assert result["weight_input_g"] == 691.2
+    assert result["execution_status"] == "INVALID SEX"
+    assert result["publication_status"] == "FAILED"
+
+
+def test_prototype_integration_out_of_domain_weight_does_not_publish_predictions(
+    tmp_path,
+):
+    from ml2.inference_ml2 import predict_next
+
+    client = Mock()
+    client.is_hardware_connected.return_value = True
+    client.read_input.side_effect = lambda name: {
+        "weight_g": 102.06,
+        "age_days": 21,
+        "sex": 1,
+    }[name]
+    with pytest.raises(InputValidationError, match="outside the trained"):
+        execute(
+            _integration_args(),
+            client_factory=lambda: client,
+            predictor=predict_next,
+            data_root=tmp_path / "history",
+        )
+    client.update_output.assert_called_once_with(
+        "v35", "INPUT OUTSIDE MODEL DOMAIN"
+    )
