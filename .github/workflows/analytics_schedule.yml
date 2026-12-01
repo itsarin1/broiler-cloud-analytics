@@ -21,8 +21,6 @@ on:
       - requirements-test.txt
       - tests/**
       - .github/workflows/analytics_schedule.yml
-  schedule:
-    - cron: "*/5 * * * *"
   workflow_dispatch:
     inputs:
       execution_mode:
@@ -76,18 +74,11 @@ jobs:
             requirements-test.txt
             ml2/requirements.txt
       - name: Install pinned validation and ML-2 dependencies
-        if: github.event_name != 'schedule'
         run: python -m pip install -r requirements-test.txt -r ml2/requirements.txt
       - name: Run Cloud Analytics and ML-2 regression tests
-        if: github.event_name != 'schedule'
         run: python -m pytest -q
-      - name: Scheduled offline fixture run
-        if: github.event_name == 'schedule'
-        run: |
-          set -o pipefail
-          python analytics.py --mode dry-run --data-root "$RUNNER_TEMP/cloud-analytics" | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Offline dry-run after validation
-        if: github.event_name != 'schedule' && (github.event_name != 'workflow_dispatch' || inputs.execution_mode == 'dry-run')
+        if: github.event_name != 'workflow_dispatch' || inputs.execution_mode == 'dry-run'
         run: |
           set -o pipefail
           python analytics.py --mode dry-run --data-root "$RUNNER_TEMP/cloud-analytics" | tee -a "$GITHUB_STEP_SUMMARY"
@@ -127,12 +118,12 @@ jobs:
             echo "## Cloud Analytics"
             echo ""
             echo "- Event: \`${GITHUB_EVENT_NAME}\`"
-            echo "- Scheduled runs and dry-runs are offline only."
+            echo "- Offline fixture runs make no Blynk requests."
             echo "- Live mode is fail-closed until reliable source measurement timestamps exist."
             echo "- No actuator, ML-1, or ML-2 datastream is written."
           } >> "$GITHUB_STEP_SUMMARY"
       - name: Upload offline dry-run history
-        if: always() && github.event_name != 'schedule' && (github.event_name != 'workflow_dispatch' || inputs.execution_mode == 'dry-run')
+        if: always() && (github.event_name != 'workflow_dispatch' || inputs.execution_mode == 'dry-run')
         uses: actions/upload-artifact@v4
         with:
           name: cloud-analytics-offline-${{ github.run_id }}-${{ github.run_attempt }}

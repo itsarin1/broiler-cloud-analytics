@@ -559,7 +559,7 @@ def test_prototype_artifact_merge_is_idempotent(tmp_path):
         assert len(list(csv.DictReader(f))) == 1
 
 
-def test_workflow_never_assigns_live_secret_to_schedule_or_dry_run(tmp_path):
+def test_workflow_disables_schedule_and_keeps_offline_and_authorized_modes(tmp_path):
     workflow = (
         analytics.Path(__file__).resolve().parents[1]
         / ".github"
@@ -567,9 +567,11 @@ def test_workflow_never_assigns_live_secret_to_schedule_or_dry_run(tmp_path):
         / "analytics_schedule.yml"
     )
     text = workflow.read_text(encoding="utf-8")
-    scheduled_section = text.split("schedule:", 1)[1].split("workflow_dispatch:", 1)[0]
-    assert 'cron: "*/5 * * * *"' in scheduled_section
-    assert "BLYNK_TOKEN" not in scheduled_section
+    assert "\n  schedule:" not in text
+    assert "workflow_dispatch:" in text
+    assert "pull_request:" in text
+    assert "default: dry-run" in text
+    assert "- integration-test" in text
     assert "repository_dispatch" not in text
     assert "V19" not in text
     assert "BLYNK_TOKEN:" in text

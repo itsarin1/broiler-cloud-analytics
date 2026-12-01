@@ -161,14 +161,12 @@ uses non-force push/rebase retries.
 
 ## Workflow, security, and message budget
 
-`.github/workflows/analytics_schedule.yml` has a five-minute GitHub schedule and
-manual dispatch. Scheduled execution is **offline dry-run only**; it never receives
-the Blynk secret. `repository_dispatch` was removed because it supplied no usable
-measurement timestamp or consumed event payload and could cause duplicate latest-
-value polling. GitHub schedules can be delayed or dropped during load and are not a
-real-time guarantee. The 5-minute schedule is 288 workflow starts/day; they run a
-small offline fixture only, do not install dependencies, call Blynk, persist history,
-or upload artifacts. Monitor Actions usage before retaining this cadence.
+`.github/workflows/analytics_schedule.yml` has pull-request CI and manual dispatch,
+with **no periodic schedule trigger**. Push and pull-request validation runs pinned
+offline tests and a synthetic dry-run; neither receives the Blynk token. Manual
+`integration-test` remains separately authorized, while `live` remains fail-closed.
+`repository_dispatch` was removed because it supplied no usable measurement
+timestamp or consumed event payload and could cause duplicate latest-value polling.
 
 The manually selected `integration-test` path alone receives `BLYNK_TOKEN`, after
 two boolean confirmations. A third confirmation and the exact configured sampling
