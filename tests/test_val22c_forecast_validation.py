@@ -172,6 +172,7 @@ def _workflow_staging_loop():
                 "data/cloud_analytics/prototype/observations.csv",
                 "data/cloud_analytics/prototype/state.json",
             ],
+        ),
         (False, False, ["data/cloud_analytics/prototype/observations.csv"]),
         (
             True,
