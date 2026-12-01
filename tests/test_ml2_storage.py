@@ -6,6 +6,7 @@ from ml2.storage import (
     PREDICTION_COLUMNS,
     append_execution_log,
     merge_live_artifact,
+    record_integration_result,
     record_prediction,
 )
 
@@ -94,3 +95,47 @@ def test_merge_live_artifact_is_idempotent_and_excludes_simulation(tmp_path):
         rows = list(csv.DictReader(file))
     assert len(rows) == 1
     assert rows[0]["source"] == "live"
+
+
+def test_integration_test_history_has_isolated_csv_and_json(tmp_path):
+    data_root = tmp_path / "data" / "ml2"
+    production = data_root / "predictions.csv"
+    production.parent.mkdir(parents=True)
+    production.write_text("unchanged production history\n", encoding="utf-8")
+    record_integration_result(
+        {
+            "integration_test_id": "test-id",
+            "timestamp": "2026-12-01T04:00:00+00:00",
+            "age_input_days": 21,
+            "weight_input_g": 691.2,
+            "sex_input": 1,
+            "age_target_days": 28,
+            "weight_predicted_g": 1268.1,
+            "feed_predicted_g_per_bird": 774.2,
+            "interval_days": 7,
+            "weight_gain_g": 576.9,
+            "adg_predicted_g_per_day": 82.4,
+            "fcr_period_predicted": 1.34,
+            "model_version": "test-version",
+            "execution_status": "SUCCESS",
+            "publication_status": "PUBLISHED",
+            "error_code": "",
+            "error_message": "",
+        },
+        data_root / "integration_test",
+    )
+    integration_dir = data_root / "integration_test"
+    with (integration_dir / "integration_test_results.csv").open(
+        newline="", encoding="utf-8"
+    ) as file:
+        rows = list(csv.DictReader(file))
+    result = json.loads(
+        (integration_dir / "latest_integration_test.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    assert rows[0]["weight_input_g"] == "691.2"
+    assert rows[0]["publication_status"] == "PUBLISHED"
+    assert result["age_target_days"] == 28
+    assert result["timestamp"] == "2026-12-01T04:00:00+00:00"
+    assert production.read_text(encoding="utf-8") == "unchanged production history\n"

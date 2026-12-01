@@ -1,6 +1,7 @@
-"""CLI runner for isolated dry-run, Blynk live, and demo-simulation inference."""
+"""CLI runner for dry-run, Blynk live, demo, and prototype integration inference."""
 
 import argparse
+import hashlib
 import json
 import math
 from datetime import datetime, timezone
@@ -66,6 +67,38 @@ def _output_values(result, status, published_at):
     return values
 
 
+def _integration_result(record, age, weight, sex):
+    identity = {
+        "timestamp": record["timestamp"],
+        "age_input_days": age,
+        "weight_input_g": weight,
+        "sex_input": sex,
+        "model_version": record["model_version"],
+    }
+    test_id = hashlib.sha256(
+        json.dumps(identity, sort_keys=True, default=str).encode("utf-8")
+    ).hexdigest()
+    return {
+        "integration_test_id": test_id,
+        "timestamp": record["timestamp"],
+        "age_input_days": age,
+        "weight_input_g": weight,
+        "sex_input": sex,
+        "age_target_days": record.get("age_target_days"),
+        "weight_predicted_g": record.get("weight_predicted_g"),
+        "feed_predicted_g_per_bird": record.get("feed_predicted_g_per_bird"),
+        "interval_days": record.get("interval_days"),
+        "weight_gain_g": record.get("weight_gain_g"),
+        "adg_predicted_g_per_day": record.get("adg_predicted_g_per_day"),
+        "fcr_period_predicted": record.get("fcr_period_predicted"),
+        "model_version": record["model_version"],
+        "execution_status": record["inference_status"],
+        "publication_status": record["publication_status"],
+        "error_code": record.get("error_code", ""),
+        "error_message": sanitize_error(record.get("error_message", "")),
+    }
+
+
 def publish_prediction(client, result, status, published_at):
     """Write and read back only ML-2 output pins; never claim partial success."""
     outputs = _output_values(result, status, published_at)
@@ -82,6 +115,7 @@ def publish_prediction(client, result, status, published_at):
         if pin in completion_pins
     }
     written = []
+    timestamp_update_attempted = False
     try:
         for pin, value in prediction_outputs.items():
             client.update_output(pin, value)
@@ -91,6 +125,8 @@ def publish_prediction(client, result, status, published_at):
             if not _matches_output(pin, expected, actual):
                 raise BlynkAPIError("get", f"Blynk read-back mismatch for {pin}")
         for pin, value in completion_outputs.items():
+            if pin == OUTPUT_PINS["published_at"]:
+                timestamp_update_attempted = True
             client.update_output(pin, value)
             written.append(pin)
         for pin, expected in completion_outputs.items():
@@ -99,10 +135,11 @@ def publish_prediction(client, result, status, published_at):
                 raise BlynkAPIError("get", f"Blynk read-back mismatch for {pin}")
     except (BlynkAPIError, ValueError) as exc:
         failure_status = "PARTIAL UPDATE" if written else "API ERROR"
-        try:
-            client.update_output(OUTPUT_PINS["status"], failure_status)
-        except (BlynkAPIError, ValueError):
-            pass
+        if not timestamp_update_attempted:
+            try:
+                client.update_output(OUTPUT_PINS["status"], failure_status)
+            except (BlynkAPIError, ValueError):
+                pass
         raise PublicationError(failure_status, str(exc)) from exc
     return status
 
@@ -130,6 +167,8 @@ def _result_record(result, source, timestamp, inference_status, publication_stat
 def _history_directory(mode, data_root):
     if mode == "live":
         return data_root
+    if mode == "integration-test":
+        return data_root / "integration_test"
     return data_root / ("dry_run" if mode == "dry-run" else "demo")
 
 
@@ -179,21 +218,43 @@ def execute(
     data_root = Path(data_root or ROOT / "data" / "ml2")
     history = _history_directory(mode, data_root)
     timestamp = _iso_timestamp(now)
-    source = {"dry-run": "dry_run", "live": "live", "demo-simulation": "simulation"}[
-        mode
-    ]
+    source = {
+        "dry-run": "dry_run",
+        "live": "live",
+        "demo-simulation": "simulation",
+        "integration-test": "integration_test",
+    }[mode]
     client = None
+    raw_age = None
+    raw_weight = None
+    raw_sex = None
+    result = None
+    publication_completed = False
+    publication_status = "NOT PUBLISHED"
 
     try:
-        if mode == "live":
-            if not args.confirm_input_fresh:
+        if mode in ("live", "integration-test"):
+            if mode == "live" and not args.confirm_input_fresh:
                 raise ExecutionError(
                     "INPUT FRESHNESS CONFIRMATION REQUIRED",
                     "freshness_confirmation",
                     "Confirm that Blynk V3, V22, and V31 were manually updated for this inference.",
                 )
+            if mode == "integration-test" and not args.confirm_input_fresh:
+                raise ExecutionError(
+                    "INPUT FRESHNESS CONFIRMATION REQUIRED",
+                    "prototype_freshness_confirmation",
+                    "Confirm that Blynk V3, V22, and V31 were manually refreshed for prototype testing.",
+                )
+            if mode == "integration-test" and not args.authorize_prototype_publish:
+                raise ExecutionError(
+                    "PROTOTYPE PUBLICATION NOT AUTHORIZED",
+                    "prototype_publish_authorization",
+                    "Explicitly authorize prototype test publication before running integration-test mode.",
+                )
             client = client_factory()
-            client.update_output(OUTPUT_PINS["status"], "RUNNING")
+            if mode == "live":
+                client.update_output(OUTPUT_PINS["status"], "RUNNING")
             if not client.is_hardware_connected():
                 raise ExecutionError(
                     "DEVICE OFFLINE",
@@ -224,6 +285,9 @@ def execute(
         if mode == "live":
             inference_status = "SUCCESS"
             publication_status = "PENDING"
+        elif mode == "integration-test":
+            inference_status = "SUCCESS"
+            publication_status = "PENDING"
         elif mode == "demo-simulation":
             inference_status = "SIMULATION / DEMO"
             publication_status = (
@@ -233,38 +297,52 @@ def execute(
             inference_status = "SUCCESS"
             publication_status = "NOT PUBLISHED"
 
-        status = inference_status
-        if result["adg_predicted_g_per_day"] < 0:
+        status = "PROTOTYPE / TEST" if mode == "integration-test" else inference_status
+        if mode != "integration-test" and result["adg_predicted_g_per_day"] < 0:
             status += " | NEGATIVE GAIN; V32/V33 UNCHANGED (FCR N/A)"
-        elif result["fcr_period_predicted"] is None:
+        elif mode != "integration-test" and result["fcr_period_predicted"] is None:
             status += " | FCR NOT AVAILABLE; V33 UNCHANGED"
 
         if client is not None:
             try:
                 publish_prediction(client, result, status, timestamp)
             except PublicationError as exc:
-                record = _result_record(
-                    result, source, timestamp, inference_status, exc.status
-                )
-                record_prediction(record, history)
+                if mode != "integration-test":
+                    partial_record = _result_record(
+                        result, source, timestamp, inference_status, exc.status
+                    )
+                    record_prediction(partial_record, history)
                 raise
-            metrics_unavailable = result["adg_predicted_g_per_day"] < 0
-            publication_status = (
-                "SIMULATION PUBLISHED WITH UNAVAILABLE METRICS"
-                if mode == "demo-simulation" and metrics_unavailable
-                else "SIMULATION PUBLISHED"
-                if mode == "demo-simulation"
-                else "PUBLISHED WITH UNAVAILABLE METRICS"
-                if metrics_unavailable
-                else "PUBLISHED"
-            )
+            publication_completed = True
+            if mode == "integration-test":
+                publication_status = "PUBLISHED"
+            else:
+                metrics_unavailable = result["adg_predicted_g_per_day"] < 0
+                publication_status = (
+                    "SIMULATION PUBLISHED WITH UNAVAILABLE METRICS"
+                    if mode == "demo-simulation" and metrics_unavailable
+                    else "SIMULATION PUBLISHED"
+                    if mode == "demo-simulation"
+                    else "PUBLISHED WITH UNAVAILABLE METRICS"
+                    if metrics_unavailable
+                    else "PUBLISHED"
+                )
         record = _result_record(
             result, source, timestamp, inference_status, publication_status
         )
-        prediction_id, inserted = record_prediction(record, history)
-        record["prediction_id"] = prediction_id
-        record["validation_status"] = "VALID"
-        record["history_deduplicated"] = not inserted
+        if mode == "integration-test":
+            from ml2.storage import record_integration_result
+
+            integration_record = _integration_result(
+                record, raw_age, raw_weight, raw_sex
+            )
+            record_integration_result(integration_record, history)
+            record.update(integration_record)
+        else:
+            prediction_id, inserted = record_prediction(record, history)
+            record["prediction_id"] = prediction_id
+            record["validation_status"] = "VALID"
+            record["history_deduplicated"] = not inserted
         append_execution_log(
             {
                 "timestamp": timestamp,
@@ -278,11 +356,38 @@ def execute(
         return record
     except Exception as exc:
         status = _error_status(exc)
-        if client is not None:
+        if client is not None and not (
+            mode == "integration-test"
+            and (
+                isinstance(exc, PublicationError)
+                or publication_completed
+            )
+        ):
             try:
                 client.update_output(OUTPUT_PINS["status"], status)
             except (BlynkAPIError, ValueError):
                 pass
+        if mode == "integration-test":
+            from ml2.storage import record_integration_result
+
+            integration_record = _integration_result(
+                {
+                    **(result or {}),
+                    "timestamp": timestamp,
+                    "source": source,
+                    "model_version": MODEL_VERSION,
+                    "inference_status": status,
+                    "publication_status": (
+                        exc.status if isinstance(exc, PublicationError) else "FAILED"
+                    ),
+                    "error_code": _error_code(exc),
+                    "error_message": sanitize_error(exc),
+                },
+                raw_age,
+                raw_weight,
+                raw_sex,
+            )
+            record_integration_result(integration_record, history)
         append_execution_log(
             {
                 "timestamp": timestamp,
@@ -302,7 +407,7 @@ def _parser():
     )
     parser.add_argument(
         "--mode",
-        choices=("dry-run", "live", "demo-simulation"),
+        choices=("dry-run", "live", "demo-simulation", "integration-test"),
         default="dry-run",
     )
     parser.add_argument("--age", type=str)
@@ -317,6 +422,11 @@ def _parser():
         "--confirm-input-fresh",
         action="store_true",
         help="Confirm Blynk V3/V22/V31 were manually refreshed for this inference.",
+    )
+    parser.add_argument(
+        "--authorize-prototype-publish",
+        action="store_true",
+        help="Explicitly authorize publishing outputs for a prototype integration test.",
     )
     parser.add_argument(
         "--publish-demo",
@@ -334,6 +444,10 @@ def main(argv=None):
         _parser().error("dry-run and demo-simulation require --age, --bw, and --sex")
     if args.mode != "demo-simulation" and args.publish_demo:
         _parser().error("--publish-demo is valid only with demo-simulation mode")
+    if args.mode != "integration-test" and args.authorize_prototype_publish:
+        _parser().error(
+            "--authorize-prototype-publish is valid only with integration-test mode"
+        )
     try:
         record = execute(args, data_root=args.data_root)
     except Exception as exc:

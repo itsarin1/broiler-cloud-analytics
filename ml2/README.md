@@ -118,6 +118,7 @@ Use `execution_mode=demo-simulation` with explicit sample inputs. By default it 
 | `data/ml2/execution_log.csv` | Sanitized live execution outcomes; credentials are not stored. |
 | `data/ml2/dry_run/` | Separate dry-run CSV, latest JSON, and log. |
 | `data/ml2/demo/` | Separate simulation CSV, latest JSON, and log. |
+| `data/ml2/integration_test/` | Prototype-only integration CSV, latest JSON, and execution log; uploaded as a separate Actions artifact and never merged into live history. |
 
 Repeated inference with unchanged source, input, and model version reuses the same ID and does not append another prediction row. Actions artifacts retain each run's result. When `ML2_HISTORY_ENABLED=true`, a separate job with `contents: write` merges only live artifact records into the latest repository history, deduplicates IDs, and commits without force-pushing. It shares the existing `kandang-analytics` concurrency group to avoid racing the legacy analytics commit. Dry-run/demo histories are never merged into live repository history.
 
@@ -125,14 +126,14 @@ The Blynk client enforces HTTPS, a Blynk Cloud hostname, timeout, bounded retry/
 
 ## Tests and verification status
 
-Automated tests are in `tests/` and use the real supplied artifacts for model inference plus mocked Blynk APIs for network behavior. The workflow runs them before inference. Tests cover artifact loading, the valid male/female and final-interval inputs, invalid ages/weights/sex, offline behavior, API errors, output pin restrictions, storage deduplication/source separation, dry-run isolation, and partial updates.
+Automated tests are in `tests/` and use the real supplied artifacts for model inference plus mocked Blynk APIs for network behavior. The workflow runs them before inference. Tests cover artifact loading, the valid male/female and final-interval inputs, invalid ages/weights/sex, offline behavior, API errors, output pin restrictions, storage deduplication/source separation, dry-run isolation, partial updates, and prototype integration input/auth/output/history behavior.
 
 | Check | Result |
 |---|---|
 | Ubuntu / Python runtime | PASS — Python 3.12.16. |
 | Pinned dependencies | PASS — NumPy 2.5.4, pandas 3.0.6, scikit-learn 1.9.1, SciPy 1.18.1, and joblib 1.6.0 installed. |
 | Original model loading and SHA-256 checks | PASS — both supplied artifacts loaded after integrity verification; no serialization-version warning. |
-| ML-2 offline tests | PASS — 52 passed, 0 failed, 0 skipped, including T01-T08 and mocked Blynk/storage cases. |
+| ML-2 offline tests | PASS — 61 passed, 0 failed, 0 skipped, including T01-T08 and mocked prototype Blynk/storage cases. |
 | Dry-run, age 21 / 750 g / male | PASS — target 28 days; predicted weight 1268.1 g, feed 774.2 g/bird, ADG 74.0 g/day, and period FCR 1.49. |
 | Dry-run Blynk isolation | PASS — no Blynk client is constructed; live and demo-publish steps are skipped on the push workflow. |
 | Legacy analytics regression | PASS — `analytics.py`, root `requirements.txt`, the existing analytics workflow, and existing historical data are unchanged. Only the new `data/ml2/` files are added. |
@@ -148,6 +149,14 @@ The GitHub Actions dry-run is successful, but live deployment remains subject to
 - **Device offline / stale inputs:** check Blynk hardware connectivity, manually refresh V3/V22/V31, and re-run only after confirming freshness.
 - **API ERROR / PARTIAL UPDATE:** check Blynk token/host, connectivity, rate limits, and the run's sanitized log. Compare V35/V37 and treat earlier output values as stale until a successful read-back.
 - **History was not committed:** verify `ML2_HISTORY_ENABLED=true`, the workflow completed successfully, and the persistence job had its scoped `contents: write` permission. The Actions artifact is still the run record.
+
+## Prototype integration test
+
+The `integration-test` workflow mode reads current values directly from Blynk V3 (weight), V22 (age), and V31 (sex), applies the supplied verified models and normal validation, then publishes only ML-2 output datastreams V20, V27, V32-V37. On a successful run V35 is exactly `PROTOTYPE / TEST`; V37 is published last after the other output values have been written and verified. This mode does not write simulated inputs, production live history, actual ADG/FCR, ML-1 pins, or actuator controls.
+
+Before dispatching, manually refresh and inspect the prototype's V3/V22/V31 values and confirm they are biologically meaningful inputs in the model's training domain. In GitHub Actions, choose `execution_mode=integration-test` and explicitly set both `confirm_prototype_inputs_fresh=true` and `authorize_prototype_publish=true`. Either confirmation left false prevents the integration command from running. The mode intentionally publishes to the configured ML-2 outputs, so use it only when that test publication is authorized. Do not hardcode expected sample readings; the workflow always reads the current Blynk datastreams.
+
+The run writes `integration_test_results.csv`, `latest_integration_test.json`, and `execution_log.csv` under `data/ml2/integration_test/`; that directory alone is uploaded as the integration artifact. Test rows contain the observed inputs, predictions when available, timestamp, execution/publication status, and sanitized error details. Even invalid input attempts are recorded in this isolated directory. The live-history persistence job only runs for `execution_mode=live`.
 
 ## Rollback
 

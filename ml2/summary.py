@@ -14,8 +14,14 @@ def main():
         "dry-run": "dry_run",
         "demo-simulation": "demo",
         "live": "",
+        "integration-test": "integration_test",
     }.get(mode, "dry_run")
-    path = ROOT / "data" / "ml2" / folder / "latest_prediction.json"
+    result_name = (
+        "latest_integration_test.json"
+        if mode == "integration-test"
+        else "latest_prediction.json"
+    )
+    path = ROOT / "data" / "ml2" / folder / result_name
     summary_file = os.environ.get("GITHUB_STEP_SUMMARY")
     if not summary_file:
         return
@@ -36,17 +42,31 @@ def main():
         except (OSError, ValueError):
             lines.extend(["- Result: prediction history is not valid JSON"])
         else:
-            lines.extend(
-                [
-                    f"- Source: `{result.get('source', 'unknown')}`",
-                    f"- Inference status: `{result.get('inference_status', 'unknown')}`",
-                    f"- Publication status: `{result.get('publication_status', 'unknown')}`",
-                    f"- Target age: `{result.get('age_target_days', 'n/a')} days`",
-                    f"- Predicted weight: `{result.get('weight_predicted_g', 'n/a')} g`",
-                    f"- Predicted feed: `{result.get('feed_predicted_g_per_bird', 'n/a')} g/bird/interval`",
-                    f"- Timestamp: `{result.get('timestamp', 'n/a')}`",
-                ]
-            )
+            if mode == "integration-test":
+                lines.extend(
+                    [
+                        f"- Input age: `{result.get('age_input_days', 'n/a')} days`",
+                        f"- Input weight: `{result.get('weight_input_g', 'n/a')} g`",
+                        f"- Input sex: `{result.get('sex_input', 'n/a')}`",
+                        f"- Execution status: `{result.get('execution_status', 'unknown')}`",
+                        f"- Publication status: `{result.get('publication_status', 'unknown')}`",
+                        f"- Predicted weight: `{result.get('weight_predicted_g', 'n/a')} g`",
+                        f"- Predicted feed: `{result.get('feed_predicted_g_per_bird', 'n/a')} g/bird/interval`",
+                        f"- Timestamp: `{result.get('timestamp', 'n/a')}`",
+                    ]
+                )
+            else:
+                lines.extend(
+                    [
+                        f"- Source: `{result.get('source', 'unknown')}`",
+                        f"- Inference status: `{result.get('inference_status', 'unknown')}`",
+                        f"- Publication status: `{result.get('publication_status', 'unknown')}`",
+                        f"- Target age: `{result.get('age_target_days', 'n/a')} days`",
+                        f"- Predicted weight: `{result.get('weight_predicted_g', 'n/a')} g`",
+                        f"- Predicted feed: `{result.get('feed_predicted_g_per_bird', 'n/a')} g/bird/interval`",
+                        f"- Timestamp: `{result.get('timestamp', 'n/a')}`",
+                    ]
+                )
     else:
         lines.append("- Result: no valid prediction was stored.")
     with Path(summary_file).open("a", encoding="utf-8") as file:

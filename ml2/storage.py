@@ -38,6 +38,25 @@ EXECUTION_COLUMNS = (
     "error_code",
     "error_message",
 )
+INTEGRATION_TEST_COLUMNS = (
+    "integration_test_id",
+    "timestamp",
+    "age_input_days",
+    "weight_input_g",
+    "sex_input",
+    "age_target_days",
+    "weight_predicted_g",
+    "feed_predicted_g_per_bird",
+    "interval_days",
+    "weight_gain_g",
+    "adg_predicted_g_per_day",
+    "fcr_period_predicted",
+    "model_version",
+    "execution_status",
+    "publication_status",
+    "error_code",
+    "error_message",
+)
 
 
 class StorageError(RuntimeError):
@@ -155,6 +174,21 @@ def append_execution_log(record, directory):
         safe_record.get("error_message", "")
     )
     _append_row(Path(directory) / "execution_log.csv", EXECUTION_COLUMNS, safe_record)
+
+
+def record_integration_result(record, directory):
+    """Append a prototype integration attempt to its isolated CSV/JSON history."""
+    directory = Path(directory)
+    safe_record = dict(record)
+    safe_record["error_message"] = sanitize_error(
+        safe_record.get("error_message", "")
+    )
+    _append_row(
+        directory / "integration_test_results.csv",
+        INTEGRATION_TEST_COLUMNS,
+        safe_record,
+    )
+    _atomic_json(directory / "latest_integration_test.json", safe_record)
 
 
 def merge_live_artifact(source_directory, target_directory=None):
