@@ -52,6 +52,8 @@ OUTPUT_PINS = {
     "feed_fulfillment_pct": "v24",
     "feed_requirement_remaining_g": "v25",
 }
+ENVIRONMENTAL_INPUT_NAMES = ("temperature_c", "relative_humidity_pct")
+ENVIRONMENTAL_OUTPUT_PINS = frozenset(("v16", "v17"))
 
 INPUT_LIMITS = {
     "temperature_c": (5.0, 55.0),
@@ -436,6 +438,24 @@ class BlynkClient:
         if number is None or not low <= number <= high:
             raise ValueError(f"{pin} output is invalid or outside its allowed range")
         self._request("update", {pin: str(number)})
+
+    def read_output(self, pin):
+        if pin not in OUTPUT_LIMITS:
+            raise ValueError("Cloud Analytics may only verify assigned analytics outputs")
+        raw = self._request("get", {pin: ""})
+        try:
+            value = json.loads(raw)
+        except (TypeError, ValueError):
+            value = raw.strip()
+        if isinstance(value, list):
+            if len(value) != 1:
+                raise ValueError("Blynk returned an unexpected output response")
+            value = value[0]
+        number = _finite_number(value)
+        low, high = OUTPUT_LIMITS[pin]
+        if number is None or not low <= number <= high:
+            raise ValueError(f"Blynk returned an invalid {pin} output value")
+        return number
 
 
 def validate_snapshot(raw_values):
@@ -1124,6 +1144,23 @@ def read_blynk_snapshot(client):
     return values, statuses
 
 
+def read_blynk_environmental_snapshot(client):
+    """Read only the two environmental channels used by THI and forecasting."""
+    values = {}
+    statuses = {}
+    for name in ENVIRONMENTAL_INPUT_NAMES:
+        try:
+            values[name] = client.read_input(name)
+            statuses[name] = "READ"
+        except BlynkAPIError:
+            values[name] = None
+            statuses[name] = "MISSING"
+        except ValueError:
+            values[name] = None
+            statuses[name] = "INVALID"
+    return values, statuses
+
+
 def publish_outputs(client, outputs):
     """Write only prevalidated analytics pins; V19 and all ML pins are excluded."""
     written = []
@@ -1136,6 +1173,31 @@ def publish_outputs(client, outputs):
     except (BlynkAPIError, ValueError) as exc:
         return "PARTIAL UPDATE" if written else "API ERROR", written, str(exc)
     return "PUBLISHED", written, ""
+
+
+def publish_environmental_outputs(client, outputs):
+    """Write and read back only validated environmental analytics pins."""
+    if not outputs or not set(outputs).issubset(ENVIRONMENTAL_OUTPUT_PINS):
+        return "INVALID OUTPUT", [], "Only validated V16/V17 values may be published."
+    written = []
+    try:
+        for pin in ("v16", "v17"):
+            if pin not in outputs:
+                continue
+            value = _finite_number(outputs[pin])
+            low, high = OUTPUT_LIMITS[pin]
+            if value is None or not low <= value <= high:
+                raise ValueError(f"{pin} output is invalid or outside its allowed range")
+            client.update_output(pin, value)
+            written.append(pin)
+            readback = _finite_number(client.read_output(pin))
+            if readback is None or not math.isclose(
+                readback, value, rel_tol=0.0, abs_tol=0.005
+            ):
+                return "VERIFICATION FAILED", written, f"{pin} readback did not match."
+    except (BlynkAPIError, ValueError) as exc:
+        return "PARTIAL UPDATE" if written else "API ERROR", written, str(exc)
+    return "PUBLISHED AND VERIFIED", written, ""
 
 
 def _fixture_values():
@@ -1181,6 +1243,127 @@ def _summarize(record, publication_status, error=""):
     }
 
 
+def _execute_environmental_test(
+    *,
+    data_root,
+    client_factory,
+    now,
+    confirm_freshness,
+    authorize_publish,
+):
+    client = client_factory()
+    store = HistoryStore(data_root, "environmental_test", "environmental-test")
+    try:
+        connected = client.is_hardware_connected()
+    except BlynkAPIError:
+        connected = False
+
+    raw_values = {}
+    read_statuses = {}
+    if connected:
+        raw_values, read_statuses = read_blynk_environmental_snapshot(client)
+    values = {}
+    validity = {}
+    for name in ENVIRONMENTAL_INPUT_NAMES:
+        value, status = validate_value(name, raw_values.get(name))
+        if status == "MISSING" and read_statuses.get(name) in ("INVALID", "MISSING"):
+            status = read_statuses[name]
+        values[name] = value
+        validity[name] = status
+    validity["device_connection"] = "VALID" if connected else "MISSING"
+    validity["measurement_timestamp"] = "MISSING"
+
+    outputs = {}
+    thi = calculate_thi(values["temperature_c"], values["relative_humidity_pct"])
+    if thi is not None:
+        outputs["v16"] = thi
+        validity["thi"] = "VALID"
+    else:
+        validity["thi"] = "INSUFFICIENT DATA"
+
+    forecast_status = "INSUFFICIENT DATA"
+    if connected and validity["temperature_c"] == "VALID":
+        samples = store.temperature_samples(allow_processing_proxy=True)
+        samples.append(
+            {
+                "timestamp": now.isoformat(),
+                "temperature_c": values["temperature_c"],
+            }
+        )
+        forecast, forecast_status = predict_temperature(samples, now)
+        if forecast is not None:
+            outputs["v17"] = forecast
+    validity["temperature_forecast"] = forecast_status
+
+    configuration = {
+        "freshness_confirmation": bool(confirm_freshness),
+        "publication_authorization": bool(authorize_publish),
+        "timestamp_basis": "manual_confirmation_processing_proxy",
+        "source_timestamp_available": False,
+    }
+    processing_text = now.isoformat()
+    record_id = _record_id(
+        "environmental_test",
+        "environmental-test",
+        processing_text,
+        values,
+        validity,
+        configuration,
+    )
+    existing = store.has_record(record_id)
+    safe_outputs = {}
+    for pin, value in outputs.items():
+        number = _finite_number(value)
+        low, high = OUTPUT_LIMITS[pin]
+        if number is not None and low <= number <= high:
+            safe_outputs[pin] = number
+        else:
+            validity["thi" if pin == "v16" else "temperature_forecast"] = "INVALID"
+
+    error = ""
+    if not connected:
+        publication_status = "DEVICE OFFLINE / NO DATA"
+    elif existing:
+        publication_status = "DUPLICATE NOT PUBLISHED"
+    elif safe_outputs:
+        publication_status, _, error = publish_environmental_outputs(
+            client, safe_outputs
+        )
+    else:
+        publication_status = "NO VALID OUTPUTS"
+        error = ""
+
+    record = {
+        "record_id": record_id,
+        "source": "environmental_test",
+        "execution_mode": "environmental-test",
+        "execution_status": "ENVIRONMENTAL TEST",
+        "measurement_timestamp": None,
+        "processing_timestamp": processing_text,
+        "timestamp_basis": "manual_confirmation_processing_proxy",
+        "inputs": values,
+        "outputs": safe_outputs,
+        "units": {
+            **{name: INPUT_UNITS[name] for name in ENVIRONMENTAL_INPUT_NAMES},
+            **{
+                pin: (
+                    OUTPUT_UNITS["thi"]
+                    if pin == "v16"
+                    else OUTPUT_UNITS["temperature_forecast_c"]
+                )
+                for pin in safe_outputs
+            },
+        },
+        "configuration": configuration,
+        "validity": validity,
+        "publication_status": publication_status,
+    }
+    if not existing:
+        store.append_observation(record)
+    store.save_latest_run({**record, "error": error})
+    return _summarize(record, publication_status, error)
+
+
 def execute(
     mode,
     *,
@@ -1192,12 +1375,35 @@ def execute(
     authorize_publish=False,
     confirm_representative_weight=False,
 ):
-    if mode not in ("dry-run", "integration-test", "live"):
+    if mode not in ("dry-run", "integration-test", "environmental-test", "live"):
         raise AnalyticsError("Unsupported execution mode")
     if mode == "live":
         raise AnalyticsError(
             "LIVE BLOCKED: Blynk datastream reads do not provide reliable source timestamps; "
             "no live request or publication was made."
+        )
+    if mode == "environmental-test":
+        if not confirm_freshness:
+            raise AnalyticsError(
+                "Environmental test requires manual freshness confirmation."
+            )
+        if not authorize_publish:
+            raise AnalyticsError(
+                "Environmental test requires explicit publication authorization."
+            )
+        if raw_values is not None:
+            raise AnalyticsError(
+                "Environmental test reads genuine Blynk values; supplied measurements are not accepted."
+            )
+        current = parse_timestamp(now or datetime.now(UTC))
+        if current is None:
+            raise AnalyticsError("Processing time must include a timezone.")
+        return _execute_environmental_test(
+            data_root=data_root,
+            client_factory=client_factory,
+            now=current,
+            confirm_freshness=confirm_freshness,
+            authorize_publish=authorize_publish,
         )
     if mode == "integration-test":
         if not confirm_freshness:
@@ -1314,13 +1520,39 @@ def merge_prototype_artifact(source_directory, target_directory):
     return merged
 
 
+def merge_environmental_artifact(source_directory, target_directory):
+    """Idempotently merge only isolated environmental-test observations."""
+    source_root = Path(source_directory)
+    if (source_root / "environmental_test").is_dir():
+        source_root = source_root / "environmental_test"
+    source_path = source_root / "observations.csv"
+    rows = HistoryStore._read_csv(source_path, OBSERVATION_COLUMNS)
+    target = HistoryStore(target_directory, "environmental_test", "environmental-test")
+    known = {
+        row["record_id"]
+        for row in target._read_csv(target.observations, OBSERVATION_COLUMNS)
+    }
+    merged = 0
+    for row in rows:
+        if (
+            row.get("source") != "environmental_test"
+            or row.get("execution_mode") != "environmental-test"
+        ):
+            continue
+        if row.get("record_id") not in known:
+            target._append_csv(target.observations, OBSERVATION_COLUMNS, row)
+            known.add(row.get("record_id"))
+            merged += 1
+    return merged
+
+
 def main(argv=None):
     import argparse
 
     parser = argparse.ArgumentParser(description="Cloud Analytics for Broiler IoT")
     parser.add_argument(
         "--mode",
-        choices=("dry-run", "integration-test", "live"),
+        choices=("dry-run", "integration-test", "environmental-test", "live"),
         default="dry-run",
     )
     parser.add_argument("--data-root", default="data/cloud_analytics")
@@ -1328,6 +1560,7 @@ def main(argv=None):
     parser.add_argument("--authorize-publish", action="store_true")
     parser.add_argument("--confirm-representative-weight", action="store_true")
     parser.add_argument("--merge-prototype-artifact")
+    parser.add_argument("--merge-environmental-artifact")
     parser.add_argument("--target-directory", default="data/cloud_analytics")
     args = parser.parse_args(argv)
     try:
@@ -1336,6 +1569,12 @@ def main(argv=None):
                 args.merge_prototype_artifact, args.target_directory
             )
             print(json.dumps({"merged_prototype_records": count}))
+            return 0
+        if args.merge_environmental_artifact:
+            count = merge_environmental_artifact(
+                args.merge_environmental_artifact, args.target_directory
+            )
+            print(json.dumps({"merged_environmental_records": count}))
             return 0
         result = execute(
             args.mode,

@@ -370,9 +370,15 @@ def test_mocked_blynk_reads_assigned_pins_and_writes_only_analytics_outputs(monk
     )
     assert client.is_hardware_connected() is True
     assert client.read_input("temperature_c") == 25
+    assert client.read_input("relative_humidity_pct") == 25
     client.update_output("v16", 72.76)
+    assert client.read_output("v16") == 25
     assert "v0=" in seen[1]
-    assert "v16=" in seen[2]
+    assert "v1=" in seen[2]
+    assert "v16=" in seen[3]
+    assert "v16=" in seen[4]
+    with pytest.raises(ValueError):
+        client.read_output("v3")
     for forbidden in (
         "v3", "v5", "v6", "v7", "v8", "v9", "v18", "v19", "v20",
         "v26", "v28", "v29", "v30", "v32", "v38", "v39", "v40", "v41",
@@ -611,7 +617,10 @@ def test_workflow_disables_schedule_and_keeps_offline_and_authorized_modes(tmp_p
     assert "pull_request:" in text
     assert "default: dry-run" in text
     assert "- integration-test" in text
+    assert "- environmental-test" in text
     assert "repository_dispatch" not in text
+    assert "confirm_environmental_inputs_fresh" in text
+    assert "authorize_environmental_publish" in text
     assert "V19" not in text
     assert "BLYNK_TOKEN:" in text
     dry_run_step = text.split("Offline dry-run after validation", 1)[1].split(
@@ -637,3 +646,186 @@ def test_workflow_disables_schedule_and_keeps_offline_and_authorized_modes(tmp_p
     assert "data/cloud_analytics/prototype/daily_summary.csv" in persist_step
     assert "data/cloud_analytics/prototype/state.json" in persist_step
     assert "git add data/cloud_analytics/prototype/daily_summary.csv" not in persist_step
+    environmental_step = text.split(
+        "Run manually authorized environmental test", 1
+    )[1].split("\n      - name:", 1)[0]
+    assert "--mode environmental-test" in environmental_step
+    assert "BLYNK_TOKEN:" in environmental_step
+    assert "CONFIRM_ENVIRONMENTAL_INPUTS_FRESH" in environmental_step
+    assert "AUTHORIZE_ENVIRONMENTAL_PUBLISH" in environmental_step
+    assert "${{ inputs." not in environmental_step.split("run: |", 1)[1]
+    assert "data/cloud_analytics/environmental_test/" in text
+    assert "--merge-environmental-artifact" in text
+
+
+def test_environmental_test_reads_only_environmental_pins_and_forecasts_after_three_samples(
+    tmp_path,
+):
+    class EnvironmentalClient:
+        def __init__(self):
+            self.reads = []
+            self.writes = []
+            self.outputs = {}
+            self.readbacks = []
+
+        def is_hardware_connected(self):
+            return True
+
+        def read_input(self, name):
+            self.reads.append(name)
+            return {"temperature_c": 25, "relative_humidity_pct": 60}[name]
+
+        def update_output(self, pin, value):
+            self.writes.append(pin)
+            self.outputs[pin] = value
+
+        def read_output(self, pin):
+            self.readbacks.append(pin)
+            return self.outputs[pin]
+
+    client = EnvironmentalClient()
+    results = []
+    for minutes in (-11, -6, 0):
+        results.append(
+            analytics.execute(
+                "environmental-test",
+                data_root=tmp_path,
+                client_factory=lambda: client,
+                now=NOW + timedelta(minutes=minutes),
+                confirm_freshness=True,
+                authorize_publish=True,
+            )
+        )
+
+    assert client.reads == [
+        "temperature_c",
+        "relative_humidity_pct",
+    ] * 3
+    assert client.writes == ["v16", "v16", "v16", "v17"]
+    assert client.readbacks == client.writes
+    assert [result["publication_status"] for result in results] == [
+        "PUBLISHED AND VERIFIED"
+    ] * 3
+    assert "v17" not in results[0]["outputs"]
+    assert "v17" not in results[1]["outputs"]
+    assert results[2]["outputs"]["v17"] == 25
+    store = analytics.HistoryStore(tmp_path, "environmental_test", "environmental-test")
+    with store.observations.open(newline="", encoding="utf-8") as source:
+        rows = list(csv.DictReader(source))
+    assert len(rows) == 3
+    assert all(
+        set(json.loads(row["inputs_json"])) == {
+            "temperature_c",
+            "relative_humidity_pct",
+        }
+        for row in rows
+    )
+    assert not (tmp_path / "prototype").exists()
+    assert not (tmp_path / "actual").exists()
+
+
+@pytest.mark.parametrize(
+    "flags",
+    [
+        {"authorize_publish": True},
+        {"confirm_freshness": True},
+    ],
+)
+def test_environmental_test_requires_freshness_and_publish_authorizations_before_client(
+    tmp_path, flags
+):
+    def forbidden_client():
+        pytest.fail("environmental client constructed before both confirmations")
+
+    with pytest.raises(analytics.AnalyticsError):
+        analytics.execute(
+            "environmental-test",
+            data_root=tmp_path,
+            client_factory=forbidden_client,
+            **flags,
+        )
+
+
+def test_environmental_test_rejects_supplied_or_fabricated_measurements(tmp_path):
+    with pytest.raises(analytics.AnalyticsError, match="genuine Blynk"):
+        analytics.execute(
+            "environmental-test",
+            data_root=tmp_path,
+            raw_values={"temperature_c": 25, "relative_humidity_pct": 60},
+            confirm_freshness=True,
+            authorize_publish=True,
+        )
+
+
+def test_environmental_publication_fails_when_readback_differs():
+    class MismatchClient:
+        def __init__(self):
+            self.writes = []
+
+        def update_output(self, pin, _value):
+            self.writes.append(pin)
+
+        def read_output(self, _pin):
+            return 70
+
+    status, written, error = analytics.publish_environmental_outputs(
+        MismatchClient(), {"v16": 72.76}
+    )
+    assert status == "VERIFICATION FAILED"
+    assert written == ["v16"]
+    assert "readback" in error
+
+
+def test_offline_environmental_test_never_reads_or_writes_datastreams(tmp_path):
+    class OfflineClient:
+        def is_hardware_connected(self):
+            return False
+
+        def read_input(self, _name):
+            pytest.fail("offline device should not trigger datastream reads")
+
+        def update_output(self, _pin, _value):
+            pytest.fail("offline device must not publish")
+
+    result = analytics.execute(
+        "environmental-test",
+        data_root=tmp_path,
+        client_factory=OfflineClient,
+        now=NOW,
+        confirm_freshness=True,
+        authorize_publish=True,
+    )
+    assert result["publication_status"] == "DEVICE OFFLINE / NO DATA"
+    assert result["validity"]["device_connection"] == "MISSING"
+    assert result["outputs"] == {}
+
+
+def test_environmental_history_merge_isolated_and_idempotent(tmp_path):
+    source = analytics.HistoryStore(
+        tmp_path / "artifact", "environmental_test", "environmental-test"
+    )
+    source.append_observation(
+        {
+            "record_id": "environmental-record",
+            "source": "environmental_test",
+            "execution_mode": "environmental-test",
+            "execution_status": "ENVIRONMENTAL TEST",
+            "measurement_timestamp": None,
+            "processing_timestamp": NOW.isoformat(),
+            "timestamp_basis": "manual_confirmation_processing_proxy",
+            "inputs": {"temperature_c": 25, "relative_humidity_pct": 60},
+            "outputs": {"v16": 72.76},
+            "units": {"temperature_c": "degC", "relative_humidity_pct": "%", "v16": "index"},
+            "configuration": {"freshness_confirmation": True},
+            "validity": {"temperature_c": "VALID", "relative_humidity_pct": "VALID"},
+            "publication_status": "PUBLISHED AND VERIFIED",
+        }
+    )
+    target = tmp_path / "repository"
+    assert analytics.merge_environmental_artifact(source.directory, target) == 1
+    assert analytics.merge_environmental_artifact(source.directory, target) == 0
+    with (
+        target / "environmental_test" / "observations.csv"
+    ).open(newline="", encoding="utf-8") as merged:
+        assert len(list(csv.DictReader(merged))) == 1
+    assert not (target / "prototype").exists()

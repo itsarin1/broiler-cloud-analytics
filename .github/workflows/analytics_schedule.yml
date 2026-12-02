@@ -9,6 +9,7 @@ on:
       - cloud_analytics.py
       - requirements.txt
       - requirements-test.txt
+      - docs/**
       - tests/**
       - .github/workflows/analytics_schedule.yml
   pull_request:
@@ -19,16 +20,18 @@ on:
       - cloud_analytics.py
       - requirements.txt
       - requirements-test.txt
+      - docs/**
       - tests/**
       - .github/workflows/analytics_schedule.yml
   workflow_dispatch:
     inputs:
       execution_mode:
-        description: Offline dry-run, authorized prototype test, or blocked live mode
+        description: Offline dry-run, authorized prototype or environmental test, or blocked live mode
         type: choice
         options:
           - dry-run
           - integration-test
+          - environmental-test
           - live
         default: dry-run
         required: true
@@ -44,6 +47,16 @@ on:
         required: true
       confirm_representative_weight:
         description: Confirm V3 meets the documented representative-mean protocol
+        type: boolean
+        default: false
+        required: true
+      confirm_environmental_inputs_fresh:
+        description: Confirm Blynk V0/V1 were manually refreshed within 10 minutes
+        type: boolean
+        default: false
+        required: true
+      authorize_environmental_publish:
+        description: Explicitly authorize validated V16/V17 prototype writes
         type: boolean
         default: false
         required: true
@@ -108,6 +121,23 @@ jobs:
           else
             python analytics.py --mode integration-test --confirm-freshness --authorize-publish | tee -a "$GITHUB_STEP_SUMMARY"
           fi
+      - name: Run manually authorized environmental test
+        if: github.event_name == 'workflow_dispatch' && inputs.execution_mode == 'environmental-test'
+        env:
+          BLYNK_TOKEN: ${{ secrets.BLYNK_TOKEN }}
+          BLYNK_BASE_URL: ${{ vars.BLYNK_BASE_URL }}
+          CONFIRM_ENVIRONMENTAL_INPUTS_FRESH: ${{ inputs.confirm_environmental_inputs_fresh }}
+          AUTHORIZE_ENVIRONMENTAL_PUBLISH: ${{ inputs.authorize_environmental_publish }}
+        run: |
+          if [ "$CONFIRM_ENVIRONMENTAL_INPUTS_FRESH" != "true" ]; then
+            echo "Environmental mode requires manually confirmed fresh V0/V1 inputs."
+            exit 1
+          fi
+          if [ "$AUTHORIZE_ENVIRONMENTAL_PUBLISH" != "true" ]; then
+            echo "Environmental V16/V17 publication was not authorized."
+            exit 1
+          fi
+          python analytics.py --mode environmental-test --confirm-freshness --authorize-publish | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Reject live execution until source timestamps exist
         if: github.event_name == 'workflow_dispatch' && inputs.execution_mode == 'live'
         run: python analytics.py --mode live
@@ -120,6 +150,7 @@ jobs:
             echo "- Event: \`${GITHUB_EVENT_NAME}\`"
             echo "- Offline fixture runs make no Blynk requests."
             echo "- Live mode is fail-closed until reliable source measurement timestamps exist."
+            echo "- Environmental prototype reads/writes require manual dispatch and both operator confirmations; scheduled automation is disabled."
             echo "- No actuator, ML-1, or ML-2 datastream is written."
           } >> "$GITHUB_STEP_SUMMARY"
       - name: Upload offline dry-run history
@@ -136,6 +167,14 @@ jobs:
         with:
           name: cloud-analytics-prototype-${{ github.run_id }}-${{ github.run_attempt }}
           path: data/cloud_analytics/prototype/
+          if-no-files-found: warn
+          retention-days: 90
+      - name: Upload isolated environmental history
+        if: always() && github.event_name == 'workflow_dispatch' && inputs.execution_mode == 'environmental-test'
+        uses: actions/upload-artifact@v4
+        with:
+          name: cloud-analytics-environmental-${{ github.run_id }}-${{ github.run_attempt }}
+          path: data/cloud_analytics/environmental_test/
           if-no-files-found: warn
           retention-days: 90
 
@@ -190,4 +229,51 @@ jobs:
             git rebase "origin/${BRANCH_NAME}"
           done
           echo "Could not safely push prototype history after three attempts."
+          exit 1
+
+  persist-environmental-history:
+    needs: analytics
+    if: >-
+      needs.analytics.result == 'success' &&
+      github.event_name == 'workflow_dispatch' &&
+      inputs.execution_mode == 'environmental-test'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/download-artifact@v4
+        with:
+          name: cloud-analytics-environmental-${{ github.run_id }}-${{ github.run_attempt }}
+          path: environmental-artifact
+      - name: Merge only isolated environmental history
+        run: python analytics.py --merge-environmental-artifact environmental-artifact --target-directory data/cloud_analytics
+      - name: Commit environmental history without force-pushing
+        env:
+          BRANCH_NAME: ${{ github.ref_name }}
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          if [ -f data/cloud_analytics/environmental_test/observations.csv ]; then
+            git add -- data/cloud_analytics/environmental_test/observations.csv
+          fi
+          if git diff --cached --quiet; then
+            exit 0
+          fi
+          git commit -m 'Persist authorized environmental analytics observations'
+          for attempt in 1 2 3; do
+            if git push origin "HEAD:${BRANCH_NAME}"; then
+              exit 0
+            fi
+            git fetch origin "${BRANCH_NAME}"
+            git rebase "origin/${BRANCH_NAME}"
+          done
+          echo "Could not safely push environmental history after three attempts."
           exit 1
