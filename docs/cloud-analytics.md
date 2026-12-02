@@ -23,7 +23,7 @@ are the only history formats; no external database is used.
 | Output | V14 | Actual cumulative FCR | Numeric, dimensionless | Cumulative estimated feed / cumulative flock weight gain; no daily FCR writes |
 | Output | V15 | Performance Index | Numeric, dimensionless | Requires valid survival, mean weight, age, and cumulative FCR |
 | Output | V16 | THI | Numeric, index | Valid current temperature and RH required |
-| Output | V17 | Temperature forecast +30 min | Numeric, °C | Valid, fresh, timestamped recent observations required |
+| Output | V17 | Temperature forecast +30 min | Numeric, °C | Valid, fresh recent observations required; environmental test uses operator-confirmed poll-time proxies |
 | Output | V21 | Daily feed requirement | Numeric, g/flock/day | Explicit positive per-bird target plus cited provenance and valid population/mortality |
 | Output | V24 | Feed requirement fulfillment | Numeric, % | Estimated disappearance / daily requirement × 100 |
 | Output | V25 | Remaining feed requirement | Numeric, g | Daily requirement minus estimated disappearance |
@@ -134,6 +134,7 @@ basis, input/output units, output values, per-field validity, and publication st
 |---|---|---|---|
 | `dry-run` | No | No | Synthetic, labelled fixtures under `data/cloud_analytics/dry_run/`; never actual history |
 | `integration-test` | Only after separate manual freshness and publication confirmations | Only valid V10/V11/V13/V14/V15/V16/V17/V21/V24/V25 outputs; no other pins | `data/cloud_analytics/prototype/`; separate artifact and isolated prototype history commit |
+| `environmental-test` | Only V0/V1, after separate manual freshness and publication confirmations | Only validated V16/V17 values, each read back and checked after writing | `data/cloud_analytics/environmental_test/`; separate artifact and isolated history commit |
 | `live` | No; fails closed before client construction | No | Blocked until reliable source measurement timestamps and actual provenance are available |
 
 The existing `data/log_5menit.csv` and `data/arsip_harian.csv` are preserved but
@@ -155,6 +156,14 @@ Each source directory has:
 * `latest_run.json`: the complete latest execution record, including validated
   inputs, outputs, timestamps, status, configuration, and publication result.
 
+The environmental test has its own history directory and stores only validated
+V0/V1 values, their validation status, V16/V17 values actually calculated, and
+publication/readback status. It never loads or updates the biological, feed, or
+weight state. Blynk's External HTTP API does not expose source measurement
+timestamps for these reads. The operator's freshness confirmation therefore labels
+the processing time as a **poll-time proxy**; it is not asserted as a sensor
+measurement timestamp.
+
 CSV schemas are checked before append. Record IDs deduplicate replays; daily dates
 are idempotent. History persistence stages only allow-listed files that exist;
 missing daily summaries or state are not fabricated. State is not initialized with
@@ -166,9 +175,13 @@ uses non-force push/rebase retries.
 ## Workflow, security, and message budget
 
 `.github/workflows/analytics_schedule.yml` has pull-request CI and manual dispatch,
-with **no periodic schedule trigger**. Push and pull-request validation runs pinned
+with **no periodic schedule trigger**. Automatic Blynk polling/publication remains
+disabled; environmental observations require a manually dispatched run and two
+separate operator confirmations. Push and pull-request validation runs pinned
 offline tests and a synthetic dry-run; neither receives the Blynk token. Manual
-`integration-test` remains separately authorized, while `live` remains fail-closed.
+`integration-test` remains separately authorized, `environmental-test` receives
+only V0/V1 read access and V16/V17 write/readback access, while `live` remains
+fail-closed.
 `repository_dispatch` was removed because it supplied no usable measurement
 timestamp or consumed event payload and could cause duplicate latest-value polling.
 
@@ -185,9 +198,43 @@ permission; only the isolated prototype persistence job has `contents: write`.
 **Estimated Blynk HTTP message budget per authorized integration run:** 1 hardware
 status read + 8 input reads = 9 nominal reads; up to 10 output updates = 19 nominal
 requests maximum. With two retries, worst-case request attempts are 57. No output
-readback is currently performed. Scheduled and dry-run executions use **0** Blynk
-requests. Actual Blynk plan limits are account-specific and were not inspected.
+readback is performed by `environmental-test` only. Unscheduled and dry-run
+executions use **0** Blynk requests. Actual Blynk plan limits are account-specific
+and were not inspected.
 GitHub `repository_dispatch` is no longer consumed, avoiding one poll per event.
+
+**Environmental-test budget:** 1 hardware-status read + 2 input reads, then one
+update and one readback for each validated output (at most 7 nominal requests).
+With two retries, the maximum is 21 attempts. No other input or output pin is
+accessed by this mode.
+
+### Running the V17 prototype forecast
+
+Use the Actions **Cloud Analytics** workflow's `workflow_dispatch` form and choose
+`environmental-test`. On each run, select both **Confirm environmental inputs
+fresh** and **Authorize environmental publish** only after manually refreshing
+the device's V0 temperature and V1 relative-humidity values. The workflow and
+program validate the range; they cannot independently establish sensor freshness
+because Blynk does not return source timestamps. Do not select `integration-test`
+for this environmental procedure.
+
+To supply the minimum forecast history, complete three separate authorized runs
+on the same branch:
+
+1. Run the first observation near minute 0 and wait for its history-persistence
+   job to finish.
+2. Run the second observation about 5 minutes later and again wait for persistence.
+3. Run the third about 11 minutes after the first observation. Confirm that the
+   Actions summary reports `PUBLISHED AND VERIFIED` and a valid V17 forecast.
+
+Each invocation reads only V0/V1 and publishes V16 when both inputs validate.
+V17 is left untouched until there are at least three valid temperatures spanning
+10 minutes or more in the rolling 90-minute window, with the latest operator-
+confirmed poll no older than 10 minutes. The forecast projects 30 minutes from
+that latest poll-time proxy. If V0/V1 are missing, invalid, stale by operator
+judgment, or the history is insufficient, the corresponding output is not written.
+The history commit must finish between runs so the next run sees the prior
+observations. Tests use mocked clients only and never contact Blynk.
 
 ## VAL-21 offline test matrix
 
