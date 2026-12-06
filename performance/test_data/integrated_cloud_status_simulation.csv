@@ -1,0 +1,2 @@
+weight_status,feed_status,target_status,productivity_status,fulfillment_status,daily_history_complete,observed_disappearance_g,source
+VALID,VALID,VALID,VALID,VALID,True,1450.0,SIMULATION

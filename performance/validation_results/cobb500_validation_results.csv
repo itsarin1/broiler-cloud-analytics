@@ -1,0 +1,27 @@
+test,status
+Total observations,PASS
+Unique age and sex,PASS
+as_hatched: complete age range,PASS
+as_hatched: positive body weight,PASS
+as_hatched: increasing body weight,PASS
+as_hatched: daily gain consistency,PASS
+as_hatched: daily feed consistency,PASS
+as_hatched: positive feed intake,PASS
+as_hatched: increasing cumulative feed,PASS
+as_hatched: expected missing daily feed,PASS
+female: complete age range,PASS
+female: positive body weight,PASS
+female: increasing body weight,PASS
+female: daily gain consistency,PASS
+female: daily feed consistency,PASS
+female: positive feed intake,PASS
+female: increasing cumulative feed,PASS
+female: expected missing daily feed,PASS
+male: complete age range,PASS
+male: positive body weight,PASS
+male: increasing body weight,PASS
+male: daily gain consistency,PASS
+male: daily feed consistency,PASS
+male: positive feed intake,PASS
+male: increasing cumulative feed,PASS
+male: expected missing daily feed,PASS
