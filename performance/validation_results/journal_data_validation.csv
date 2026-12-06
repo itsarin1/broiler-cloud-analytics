@@ -1,0 +1,31 @@
+test,status
+Total observations,PASS
+No duplicate observations,PASS
+T1-MC: complete age observations,PASS
+T1-MC: mean_weight_g,PASS
+T1-MC: cumulative_feed_g_per_bird,PASS
+T1-MC: cumulative_mortality,PASS
+T1-MC: living_population,PASS
+T1-MC: survival_pct,PASS
+T1-MC: reported_eef,PASS
+T2-HC: complete age observations,PASS
+T2-HC: mean_weight_g,PASS
+T2-HC: cumulative_feed_g_per_bird,PASS
+T2-HC: cumulative_mortality,PASS
+T2-HC: living_population,PASS
+T2-HC: survival_pct,PASS
+T2-HC: reported_eef,PASS
+T3-ME: complete age observations,PASS
+T3-ME: mean_weight_g,PASS
+T3-ME: cumulative_feed_g_per_bird,PASS
+T3-ME: cumulative_mortality,PASS
+T3-ME: living_population,PASS
+T3-ME: survival_pct,PASS
+T3-ME: reported_eef,PASS
+T4-HE: complete age observations,PASS
+T4-HE: mean_weight_g,PASS
+T4-HE: cumulative_feed_g_per_bird,PASS
+T4-HE: cumulative_mortality,PASS
+T4-HE: living_population,PASS
+T4-HE: survival_pct,PASS
+T4-HE: reported_eef,PASS

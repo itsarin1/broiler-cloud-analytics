@@ -1,0 +1,14 @@
+validation_group,total_tests,passed,failed,success_rate_pct
+Cobb500 Dataset,26,26,0,100.0
+Feed Requirement,12,12,0,100.0
+Feed Fulfillment,12,12,0,100.0
+Journal Dataset,30,30,0,100.0
+Performance Indicator,12,12,0,100.0
+Cloud Journal Replay,72,72,0,100.0
+Cloud Edge Case,15,15,0,100.0
+Feed History,12,12,0,100.0
+Weight History,10,10,0,100.0
+Cumulative History,12,12,0,100.0
+Integrated Output,8,8,0,100.0
+Outlier Robustness,1,1,0,100.0
+Standalone Module,8,8,0,100.0

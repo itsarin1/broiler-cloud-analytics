@@ -1,0 +1,55 @@
+name: Performance Analytics Validation
+
+on:
+  push:
+    branches:
+      - feature/performance-analytics
+    paths:
+      - 'performance/**'
+      - '.github/workflows/performance_analytics.yml'
+
+  pull_request:
+    branches:
+      - main
+    paths:
+      - 'performance/**'
+      - '.github/workflows/performance_analytics.yml'
+
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  validate-performance:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: |
+            performance/requirements.txt
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r performance/requirements.txt
+
+      - name: Run offline regression tests
+        run: |
+          python -u performance/test_performance_pipeline.py
+
+      - name: Write validation summary
+        if: success()
+        run: |
+          echo "## Si AIyam Performance Analytics" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Offline regression tests: PASS" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Data source: SIMULATION" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Blynk publication: DISABLED" >> "$GITHUB_STEP_SUMMARY"
