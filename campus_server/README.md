@@ -76,6 +76,8 @@ device connectivity, and both polling time zones. Each categorized CSV has one
 row per known pin per poll. Its `value` field is JSON-encoded (`null` for a
 missing value), preserving the distinction between absent data and numeric
 zero. The CSV's measurement timestamp field is the literal `null`.
+CSV rows also include source/mode, measurement timestamp availability, and
+sanitized API/device-status error codes.
 
 API, connection, timeout, invalid-response, and device-status failures are
 logged without request URLs, tokens, or response bodies. A failed `getAll`

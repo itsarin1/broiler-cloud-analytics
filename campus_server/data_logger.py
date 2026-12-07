@@ -43,13 +43,16 @@ CSV_FIELDS = (
     "polling_timestamp_utc",
     "polling_timestamp_jakarta",
     "measurement_timestamp_utc",
+    "measurement_timestamp_status",
     "pin",
     "datastream_name",
     "value",
     "units",
     "category",
     "device_connected",
+    "device_status_error_code",
     "api_status",
+    "api_error_code",
 )
 
 
@@ -211,6 +214,8 @@ def build_snapshot(
             }
     return {
         "snapshot_id": str(uuid.uuid4()),
+        "source": "blynk_cloud_read_only",
+        "execution_mode": "campus-read-only",
         "polling_timestamp_utc": polling_utc,
         "polling_timestamp_jakarta": polling_jakarta,
         "measurement_timestamp_utc": None,
@@ -252,6 +257,9 @@ class SnapshotStore:
                         "polling_timestamp_jakarta"
                     ],
                     "measurement_timestamp_utc": "null",
+                    "measurement_timestamp_status": snapshot[
+                        "measurement_timestamp_status"
+                    ],
                     "pin": pin,
                     "datastream_name": datastream["name"],
                     "value": json.dumps(
@@ -260,7 +268,11 @@ class SnapshotStore:
                     "units": datastream["units"] or "null",
                     "category": category,
                     "device_connected": json.dumps(snapshot["device_connected"]),
+                    "device_status_error_code": json.dumps(
+                        snapshot["device_status_error"]
+                    ),
                     "api_status": snapshot["api_status"],
+                    "api_error_code": json.dumps(snapshot["api_error"]),
                 }
                 with path.open("a", encoding="utf-8", newline="") as output:
                     writer = csv.DictWriter(output, fieldnames=CSV_FIELDS)

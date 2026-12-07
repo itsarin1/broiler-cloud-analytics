@@ -185,6 +185,8 @@ class SnapshotAndStorageTests(unittest.TestCase):
         self.assertEqual(
             snapshot["measurement_timestamp_status"], "UNAVAILABLE_FROM_GETALL"
         )
+        self.assertEqual(snapshot["source"], "blynk_cloud_read_only")
+        self.assertEqual(snapshot["execution_mode"], "campus-read-only")
         self.assertIsNone(snapshot["datastreams"]["v1"]["value"])
         self.assertEqual(snapshot["datastreams"]["v2"]["units"], "ADC count")
         self.assertEqual(snapshot["datastreams"]["v99"]["category"], None)
@@ -263,6 +265,12 @@ class SnapshotAndStorageTests(unittest.TestCase):
             self.assertEqual(snapshot["api_error"], "HTTP_503")
             self.assertIsNone(snapshot["device_connected"])
             self.assertIsNone(snapshot["datastreams"]["v0"]["value"])
+            with (Path(temp_dir) / "sensor_history.csv").open(
+                encoding="utf-8", newline=""
+            ) as source:
+                row = next(row for row in csv.DictReader(source) if row["pin"] == "v0")
+            self.assertEqual(row["api_error_code"], '"HTTP_503"')
+            self.assertEqual(row["device_status_error_code"], "null")
 
     def test_device_status_failure_does_not_discard_datastream_values(self):
         class Client:

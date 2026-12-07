@@ -1,7 +1,7 @@
 """Standard-library configuration and the audited Blynk datastream contract."""
 
-import os
 import math
+import os
 from pathlib import Path
 
 
