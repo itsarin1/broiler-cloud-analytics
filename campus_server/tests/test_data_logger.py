@@ -136,7 +136,6 @@ class ClientTests(unittest.TestCase):
                 ),
                 retries=1,
                 sleeper=lambda _: None,
-                sleeper=lambda _: None,
             )
             worker = CampusDataLogger(
                 logging_client,
@@ -149,7 +148,13 @@ class ClientTests(unittest.TestCase):
         self.assertNotIn(secret, captured.getvalue())
 
     def test_rejects_invalid_json_and_non_object_response(self):
-        for body in ("not json", "[]", "true", '{"error":{"message":"secret"}}', '{"v0":NaN}'):
+        for body in (
+            "not json",
+            "[]",
+            "true",
+            '{"error":{"message":"secret"}}',
+            '{"v0":NaN}',
+        ):
             client = BlynkClient(
                 "token",
                 "blynk.cloud",
