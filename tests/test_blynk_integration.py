@@ -1,5 +1,6 @@
 import csv
 import json
+from datetime import datetime
 from types import SimpleNamespace
 from urllib.error import HTTPError
 from unittest.mock import Mock
@@ -278,6 +279,46 @@ def test_publish_verifies_all_output_values_and_skips_unavailable_fcr():
     ]
     assert client.writes[0] == ("v35", "RUNNING")
     assert client.values["v35"] == "SUCCESS | FCR NOT AVAILABLE; V33 UNCHANGED"
+
+
+def test_publication_timestamp_is_created_after_prediction_readbacks():
+    events = []
+    timestamp = "2026-12-08T14:00:00+00:00"
+
+    class OrderedClient:
+        def __init__(self):
+            self.values = {}
+
+        def update_output(self, pin, value):
+            events.append(("write", pin))
+            self.values[pin] = value
+
+        def read_output(self, pin):
+            events.append(("read", pin))
+            return self.values[pin]
+
+    def timestamp_factory():
+        events.append(("clock", None))
+        return timestamp
+
+    client = OrderedClient()
+    publish_prediction(
+        client,
+        valid_prediction(),
+        "SUCCESS",
+        timestamp_factory=timestamp_factory,
+    )
+
+    clock_index = events.index(("clock", None))
+    v37_write_index = events.index(("write", "v37"))
+    assert clock_index < v37_write_index
+    assert max(
+        index
+        for index, event in enumerate(events)
+        if event[0] == "read" and event[1] not in ("v35", "v37")
+    ) < clock_index
+    assert events[v37_write_index + 1] == ("read", "v37")
+    assert client.values["v37"] == timestamp
 
 
 def test_running_marker_readback_precedes_any_prediction_output():
@@ -623,9 +664,10 @@ def test_prototype_integration_reads_inputs_publishes_reserved_outputs_and_isola
         "v37",
     }
     assert client.writes[-2:] == [
-        ("v37", record["timestamp"]),
+        ("v37", client.values["v37"]),
         ("v35", "PROTOTYPE / TEST"),
     ]
+    assert datetime.fromisoformat(client.values["v37"]).tzinfo is not None
     assert record["publication_status"] == "PUBLISHED"
     assert record["age_input_days"] == 21
     assert record["weight_input_g"] == 691.2
@@ -682,9 +724,10 @@ def test_authorized_demo_publication_uses_running_and_final_markers(
 
     assert client.writes[0] == ("v35", "RUNNING")
     assert client.writes[-2:] == [
-        ("v37", record["timestamp"]),
+        ("v37", client.values["v37"]),
         ("v35", "SIMULATION / DEMO"),
     ]
+    assert datetime.fromisoformat(client.values["v37"]).tzinfo is not None
     assert record["publication_status"] == "SIMULATION PUBLISHED"
     assert record["source"] == "simulation"
 
@@ -768,7 +811,7 @@ def test_prototype_integration_out_of_domain_weight_does_not_publish_predictions
         "age_days": 21,
         "sex": 1,
     }[name]
-    with pytest.raises(InputValidationError, match="outside the trained"):
+    with pytest.raises(InputValidationError, match="outside the observed"):
         execute(
             _integration_args(),
             client_factory=lambda: client,

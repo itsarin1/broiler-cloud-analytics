@@ -59,15 +59,11 @@ def validate_input(age_days, bw_g, sex, weight_ranges=None):
     low, high = (float(value) for value in band)
     if not math.isfinite(low) or not math.isfinite(high) or low <= 0 or high < low:
         raise ModelLoadError(f"Invalid model training domain for age {age}")
-    if weight < low * 0.7 or weight > high * 1.3:
+    if weight < low or weight > high:
         raise InputValidationError(
             "INPUT OUTSIDE MODEL DOMAIN",
-            f"weight {weight:g} g is outside the trained age-{age} biological domain",
+            f"weight {weight:g} g is outside the observed age-{age} training range "
+            f"{low:g}-{high:g} g",
         )
 
-    notices = []
-    if weight < low or weight > high:
-        notices.append(
-            f"Weight is outside the observed training range {low:g}-{high:g} g"
-        )
-    return age, weight, normalized_sex, notices
+    return age, weight, normalized_sex, []

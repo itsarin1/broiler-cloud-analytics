@@ -31,6 +31,22 @@ def test_rejects_weight_outside_original_biological_domain():
     assert error.value.status == "INPUT OUTSIDE MODEL DOMAIN"
 
 
+@pytest.mark.parametrize("weight", [650.0, 900.0])
+def test_rejects_extrapolation_outside_observed_training_range(weight):
+    with pytest.raises(InputValidationError) as error:
+        validate_input(21, weight, "M", WEIGHT_RANGES)
+    assert error.value.status == "INPUT OUTSIDE MODEL DOMAIN"
+    assert "observed age-21 training range" in str(error.value)
+
+
+@pytest.mark.parametrize("weight", [657.4, 781.47])
+def test_accepts_inclusive_observed_training_range_boundaries(weight):
+    age, validated_weight, sex, warnings = validate_input(
+        21, weight, "M", WEIGHT_RANGES
+    )
+    assert (age, validated_weight, sex, warnings) == (21, weight, "M", [])
+
+
 @pytest.mark.parametrize("sex", [None, "", "male", "X", 2, -1, True])
 def test_rejects_unknown_sex_instead_of_defaulting_to_female(sex):
     with pytest.raises(InputValidationError) as error:

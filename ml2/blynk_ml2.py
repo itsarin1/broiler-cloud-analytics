@@ -99,7 +99,9 @@ def _integration_result(record, age, weight, sex):
     }
 
 
-def publish_prediction(client, result, status, published_at):
+def publish_prediction(
+    client, result, status, published_at=None, *, timestamp_factory=None
+):
     """Write predictions before their publication timestamp and final status."""
     outputs = _output_values(result, status, published_at)
     status_pin = OUTPUT_PINS["status"]
@@ -122,6 +124,8 @@ def publish_prediction(client, result, status, published_at):
             actual = client.read_output(pin)
             if not _matches_output(pin, expected, actual):
                 raise BlynkAPIError("get", f"Blynk read-back mismatch for {pin}")
+        if published_at is None:
+            published_at = (timestamp_factory or _iso_timestamp)()
         client.update_output(published_at_pin, published_at)
         actual_published_at = client.read_output(published_at_pin)
         if not _matches_output(
@@ -314,7 +318,7 @@ def execute(
                     client,
                     result,
                     status,
-                    timestamp,
+                    timestamp_factory=lambda: _iso_timestamp(now),
                 )
             except PublicationError as exc:
                 if mode != "integration-test":
