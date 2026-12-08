@@ -19,9 +19,9 @@ are the only history formats; no external database is used.
 | Input | V23 | Initial population | Integer, bird | 1–100,000 |
 | Output | V10 | Representative average chicken weight | Numeric, g | Written only with the approved representative-mean contract and explicit test confirmation |
 | Output | V11 | Estimated daily feed inventory disappearance | Numeric, g/flock/day | Inventory estimate; not confirmed intake |
-| Output | V13 | Actual ADG | Numeric, g/day | Positive, timestamped representative-weight interval |
-| Output | V14 | Actual cumulative FCR | Numeric, dimensionless | Cumulative estimated feed / cumulative flock weight gain; no daily FCR writes |
-| Output | V15 | Performance Index | Numeric, dimensionless | Requires valid survival, mean weight, age, and cumulative FCR |
+| Output | V13 | Interval ADG | Numeric, g/bird/day | Difference between confirmed representative mean weights divided by positive elapsed days |
+| Output | V14 | Tracked-period estimated FCR | Numeric, dimensionless | Estimated feed disappearance / flock gain since the current performance baseline; not necessarily full-cycle |
+| Output | V15 | Performance Index | Numeric, dimensionless | Cloud path withheld unless a verified full-cycle baseline and complete feed coverage are established |
 | Output | V16 | THI | Numeric, index | Valid current temperature and RH required |
 | Output | V17 | Temperature forecast +30 min | Numeric, °C | Valid, fresh recent observations required; environmental test uses operator-confirmed poll-time proxies |
 | Output | V21 | Daily feed requirement | Numeric, g/flock/day | Explicit positive per-bird target plus cited provenance and valid population/mortality |
@@ -52,15 +52,25 @@ degrees Celsius and `RH` is relative humidity in percent. The result is a numeri
 index, not a temperature, percent, or direct measure of bird stress. Formula
 applicability, thresholds, and interpretation must be validated for broiler strain,
 age, housing, and local conditions before biological conclusions are drawn. No
-threshold is used to control actuators.
+broiler-specific validation reference for this equation is checked into the
+repository, and no threshold is used to control actuators. Inputs must each be
+present and within their configured ranges. A stale/invalid input makes THI
+unavailable; values are rounded to two decimals only for the reported output.
+The current Blynk API does not expose per-channel source timestamps or an atomic
+sensor-sample identity, so temporal coherence between V0 and V1 cannot be proven.
+Live output remains blocked; the environmental prototype path relies on an
+operator-confirmed poll-time proxy, not verified sensor timestamps.
 
 ### Temperature forecast (V17)
 
 The code preserves least-squares linear regression over a rolling **90-minute**
 window, uses at most **18** valid observations, requires **3** unique timestamps
 spanning at least **10 minutes**, and projects **30 minutes after the latest
-observation**. Timestamps must be timezone-aware; rows are normalized to UTC,
-sorted, and duplicate instants collapse deterministically to the last valid row.
+observation**. Regression uses elapsed minutes, not sample index, so irregular
+sampling is handled in the time coordinate. Timestamps must be timezone-aware;
+rows are normalized to UTC and sorted. Identical duplicate instants collapse;
+different values at the same instant make the forecast invalid instead of
+choosing a row based on input order.
 Temperatures must be within 5–55 °C. The latest point must be no more than 10
 minutes old; future, naive, malformed, invalid, and stale observations are excluded.
 Insufficient history never writes V17.
@@ -82,33 +92,54 @@ recorded sampling time. This is a proposed sampling contract, not validated
 biological evidence; the prototype has no live birds and must not claim a flock
 average.
 
-* `ADG = (ending representative mean g − starting representative mean g) / elapsed
-  days`. Elapsed time must be positive and timezone-aware; negative gain is not
-  published.
-* `Cumulative FCR = cumulative estimated flock feed disappearance / cumulative
+* Cloud `ADG = (ending representative mean g − starting representative mean g) /
+  elapsed days`. Elapsed time must be positive and timezone-aware. Zero gain is a
+  valid `0 g/bird/day` ADG but cannot produce FCR; negative gain is invalid for this
+  growth metric. Performance Analytics V13 instead reports age-to-date gain divided
+  by age.
+* Cloud `tracked-period FCR = estimated flock feed disappearance / tracked-period
   flock weight gain`. Flock gain is accumulated by interval using per-bird mean
   gain multiplied by average live birds at the two interval boundaries. A valid
-  tracking baseline and positive measured intervals are required. V14 is not
-  overwritten with a daily FCR.
+  tracking baseline and positive measured intervals are required. Unknown feed
+  intervals reset the FCR baseline; the reported period is not necessarily the
+  complete flock cycle. V14 is not overwritten with a daily FCR.
 * `PI = survival percentage × mean weight (kg) × 100 / (age days × cumulative
   FCR)`, where survival percentage is current live birds divided by initial
-  population × 100. Missing population, mortality, mean weight, age, or FCR leaves
-  PI unavailable.
+  population × 100. The Cloud path does not currently have a verified cycle-start
+  and complete-cycle feed-coverage contract, so it withholds V15 even when a
+  short tracked-period FCR exists. Performance Analytics calculates this formula
+  only from its complete, age-aligned cumulative-history path.
 
 No value is substituted for missing mortality, population, baseline weight, feed
-disappearance, or elapsed time. The weight/FCR/PI paths are intentionally blocked
-by default until the sampling contract and timestamp capability are in place.
+disappearance, or elapsed time. Cloud weight/ADG/FCR integration remains an
+authorized prototype path; live publication is blocked. Cloud PI remains
+withheld until a verified full-cycle baseline and complete feed coverage can be
+established.
 
 ### Feed inventory and requirement (V11, V21, V24, V25)
 
 V4 is feed inventory, not intake. A decrease between valid inventory readings is
 recorded as **estimated inventory disappearance** and may include spillage, waste,
-moisture changes, or measurement error. Increases above the noise threshold reset
-the inventory baseline and are marked as refills; changes below 3 g are
+moisture changes, or measurement error. Increases above the 3 g noise tolerance
+are treated as possible refills: the interval is unknown without a refill event
+and amount, and no negative disappearance is recorded. Changes within 3 g are
 `INSUFFICIENT DATA`, not zero consumption. A first observation only establishes a
-baseline. Missing observations and invalid large changes do not create consumption.
-Daily rollover writes unknown amounts as blank cells with an explicit status; it
-does not fill missed days with zeros.
+baseline. Missing/invalid samples, out-of-order or conflicting timestamps, gaps
+over 24 hours, and Jakarta-day boundary intervals break continuity. They rebase
+the next observation but preserve previously accumulated known disappearance;
+the affected daily total is marked `INCOMPLETE COVERAGE`, and V11/fulfillment
+are withheld for that day. A retry or
+process restart restores totals from `state.json`. A daily total is an observed
+subtotal; without source measurements that bracket Jakarta midnight, it is not
+proof of complete 24-hour coverage. Unknown intervals never add estimated
+disappearance.
+
+The preserved cumulative value is a subtotal of known inventory decreases, not
+proof of full-cycle intake. A `VALID` feed interval still means estimated
+disappearance, never biological consumption. In the separate Performance
+Analytics pipeline, feed histories with intervals over 60 minutes are marked
+incomplete; known valid interval subtotals are retained for review, but V11 is
+not emitted for incomplete history.
 
 V21 can use an explicitly configured positive `FEED_TARGET_G_PER_BIRD` only when
 `FEED_TARGET_AGE_DAYS` exactly matches the current age and `FEED_TARGET_SOURCE`
@@ -120,6 +151,30 @@ mortality), only when age and both counts are valid and consistent.
 `V24 = estimated daily disappearance / daily requirement × 100`.
 `V25 = daily requirement − estimated daily disappearance`. Over-fulfillment may
 exceed 100%; a negative remaining amount is meaningful and is not clamped to zero.
+Both are withheld when daily disappearance coverage or the target is incomplete.
+
+### Cloud and Performance Analytics metric contract
+
+| Metric / pin | Cloud Analytics definition | Performance Analytics definition | Units and period | Population basis / validity |
+|---|---|---|---|---|
+| V10 | Operator-confirmed representative mean read at V3 | Mean of per-bird medians after at least five valid weigh samples per bird | g/bird; one sampling session | Cloud requires the named sampling contract; Performance requires one session/age/source and valid bird IDs |
+| V11 | Sum of valid within-day V4 inventory decreases | Sum of `confirmed_refill_g − stock_change_g` for a complete daily history | g/flock/day; observed intervals | Both are estimated disappearance, not intake. Performance also requires complete hourly coverage and intervals no longer than 60 minutes |
+| V13 | Consecutive representative-mean weight difference / elapsed days | Current mean weight minus initial weight / flock age | g/bird/day; interval versus age-to-date | Cloud is interval ADG; Performance is cumulative ADG. Both need comparable weight scope |
+| V14 | Tracked-period estimated flock disappearance / tracked-period flock gain | Validated cumulative feed per bird / per-bird gain from the initial-weight baseline | Dimensionless; tracked segment versus age-to-date | Feed and gain periods must match; Performance requires complete daily cumulative history |
+| V15 | Same stated PI formula, but not emitted by Cloud without verified cycle-start and complete-cycle feed coverage | Survival % × mean weight kg × 100 / (age days × cumulative FCR) | Dimensionless; full flock-age period | Requires positive age/FCR, valid survival and mean weight, and a complete cycle-aligned FCR |
+| V21 | Explicitly configured per-bird target × living population | Cobb 500 age/sex daily-feed reference × living population | g/flock/day; current age | Cloud target needs matching age and cited configuration; Performance uses the checked-in Cobb 500 Supplement 2022 table, with blank reference ages unavailable |
+| V24 | Estimated daily disappearance / V21 × 100 | Same ratio | %; same daily period | Only when both inputs are valid and daily coverage is complete |
+| V25 | V21 − estimated daily disappearance | Same difference | g; same daily period | Negative is permitted when disappearance exceeds target |
+
+The Cloud and Performance variants are intentionally not numerically
+interchangeable: Cloud V13 is interval-based while Performance V13 is age-to-date;
+Cloud V14 is a local tracked segment while Performance V14 is based on validated
+age-complete cumulative history. Cloud V15 is withheld because its current
+tracking baseline is not proven to be flock placement. Performance V15 uses the
+formula above only after its complete-age history checks pass. No physical
+datastream capacity limit has been verified against the Blynk template; the
+repository's numeric output bounds are application validation limits, not proof
+of dashboard capacity.
 
 ## Input validity, modes, and history schema
 

@@ -9,6 +9,7 @@ import cloud_analytics as analytics
 
 UTC = timezone.utc
 NOW = datetime(2026, 12, 1, 5, 0, tzinfo=UTC)
+FEED_START = datetime(2026, 12, 1, 1, 0, tzinfo=UTC)
 
 
 def sample_values(**overrides):
@@ -28,8 +29,39 @@ def sample_values(**overrides):
 
 def test_thi_formula_and_invalid_inputs():
     assert analytics.calculate_thi(25, 60) == 72.76
+    assert analytics.calculate_thi(27.2, 60.9) == 75.96
+    assert analytics.calculate_thi(5, 1) == 50.31
+    assert analytics.calculate_thi(55, 100) == 131.0
     assert analytics.calculate_thi(0, 0) is None
     assert analytics.calculate_thi(float("nan"), 50) is None
+
+
+@pytest.mark.parametrize(
+    "temperature,humidity",
+    [(4.99, 50), (55.01, 50), (25, 0), (25, 100.01), (None, 50), (25, None)],
+)
+def test_thi_rejects_missing_and_out_of_contract_inputs(temperature, humidity):
+    assert analytics.calculate_thi(temperature, humidity) is None
+
+
+def test_thi_is_withheld_when_one_source_measurement_is_stale(tmp_path):
+    store = analytics.HistoryStore(tmp_path, "dry_run", "dry-run")
+    values = sample_values()
+    values["source_timestamps"] = {
+        "temperature_c": (NOW - timedelta(minutes=11)).isoformat(),
+        "relative_humidity_pct": (NOW - timedelta(minutes=1)).isoformat(),
+    }
+
+    record, outputs, _, _ = analytics.process_snapshot(
+        values,
+        mode="dry-run",
+        store=store,
+        processing_timestamp=NOW,
+    )
+
+    assert "v16" not in outputs
+    assert record["validity"]["temperature_c"] == "STALE"
+    assert record["validity"]["thi"] == "INSUFFICIENT DATA"
 
 
 def test_zero_age_is_valid_input():
@@ -49,10 +81,47 @@ def test_forecast_handles_out_of_order_and_duplicate_timestamps():
     samples = [
         {"timestamp": NOW.isoformat(), "temperature_c": 22},
         {"timestamp": (NOW - timedelta(minutes=10)).isoformat(), "temperature_c": 20},
-        {"timestamp": (NOW - timedelta(minutes=5)).isoformat(), "temperature_c": 99},
         {"timestamp": (NOW - timedelta(minutes=5)).isoformat(), "temperature_c": 21},
+        {"timestamp": NOW.isoformat().replace("+00:00", "Z"), "temperature_c": 22.0},
     ]
     assert analytics.predict_temperature(samples, NOW) == (28.0, "VALID")
+
+
+def test_forecast_rejects_conflicting_values_at_same_timestamp():
+    duplicate_time = (NOW - timedelta(minutes=5)).isoformat()
+    samples = [
+        {"timestamp": (NOW - timedelta(minutes=10)).isoformat(), "temperature_c": 20},
+        {"timestamp": duplicate_time, "temperature_c": 21},
+        {"timestamp": duplicate_time, "temperature_c": 22},
+        {"timestamp": NOW.isoformat(), "temperature_c": 23},
+    ]
+
+    assert analytics.predict_temperature(samples, NOW) == (None, "INVALID")
+
+
+def test_forecast_uses_irregular_elapsed_minutes_not_sample_index():
+    samples = [
+        {"timestamp": NOW.isoformat(), "temperature_c": 26},
+        {"timestamp": (NOW - timedelta(minutes=30)).isoformat(), "temperature_c": 20},
+        {"timestamp": (NOW - timedelta(minutes=17)).isoformat(), "temperature_c": 22.6},
+    ]
+
+    assert analytics.predict_temperature(samples, NOW) == (32.0, "VALID")
+
+
+def test_forecast_caps_history_to_latest_eighteen_observations():
+    samples = [
+        {
+            "timestamp": (NOW - timedelta(minutes=76 - index * 4)).isoformat(),
+            "temperature_c": value,
+        }
+        for index, value in enumerate(
+            [55, 5]
+            + [20 + 0.1 * (8 + index * 4) for index in range(18)]
+        )
+    ]
+
+    assert analytics.predict_temperature(samples, NOW) == (30.6, "VALID")
 
 
 @pytest.mark.parametrize(
@@ -106,6 +175,18 @@ def test_forecast_rejects_future_and_invalid_temperature_samples():
     assert analytics.predict_temperature(samples, NOW)[1] == "INSUFFICIENT DATA"
 
 
+def test_forecast_rejects_latest_valid_observation_older_than_ten_minutes():
+    samples = [
+        {
+            "timestamp": (NOW - timedelta(minutes=age)).isoformat(),
+            "temperature_c": 20 + (10 - age) / 5,
+        }
+        for age in (20, 15, 11)
+    ]
+
+    assert analytics.predict_temperature(samples, NOW) == (None, "STALE")
+
+
 def test_single_weight_never_becomes_representative_without_contract(tmp_path):
     store = analytics.HistoryStore(tmp_path, "prototype", "integration-test")
     record, outputs, _, _ = analytics.process_snapshot(
@@ -134,18 +215,218 @@ def test_representative_weight_requires_named_protocol_and_confirmation(tmp_path
 
 
 def test_feed_inventory_first_read_noise_refill_and_decrease():
-    state = {"last_feed_inventory_g": None, "daily_disappearance_g": None,
-             "cumulative_disappearance_g": None}
-    assert analytics._feed_state_update(state, 1000)["status"] == "INSUFFICIENT DATA"
+    state = {
+        "last_feed_inventory_g": None,
+        "daily_disappearance_g": None,
+        "cumulative_disappearance_g": None,
+    }
+    assert analytics._feed_state_update(
+        state, 1000, FEED_START
+    )["status"] == "INSUFFICIENT DATA"
     assert state["daily_disappearance_g"] is None
-    assert analytics._feed_state_update(state, 998)["status"] == "INSUFFICIENT DATA"
-    result = analytics._feed_state_update(state, 996)
+    assert analytics._feed_state_update(
+        state, 998, FEED_START + timedelta(minutes=5)
+    )["status"] == "INSUFFICIENT DATA"
+    result = analytics._feed_state_update(
+        state, 996, FEED_START + timedelta(minutes=10)
+    )
     assert result["status"] == "VALID"
     assert result["daily"] == 4
-    refill = analytics._feed_state_update(state, 1100)
+    refill = analytics._feed_state_update(
+        state, 1100, FEED_START + timedelta(minutes=15)
+    )
     assert refill["refill_detected"] is True
+    assert state["daily_disappearance_g"] == 4
+    assert state["cumulative_disappearance_g"] == 4
+    missing = analytics._feed_state_update(
+        state, None, FEED_START + timedelta(minutes=20)
+    )
+    assert missing["status"] == "MISSING"
+    assert state["daily_disappearance_g"] == 4
+    assert state["cumulative_disappearance_g"] == 4
+
+
+def test_feed_refill_preserves_known_disappearance_and_marks_coverage_incomplete():
+    state = {}
+    observations = (
+        (1000, 0),
+        (900, 60),
+        (1400, 120),
+        (1300, 180),
+    )
+    results = [
+        analytics._feed_state_update(
+            state, inventory, FEED_START + timedelta(minutes=offset)
+        )
+        for inventory, offset in observations
+    ]
+
+    assert results[1]["daily"] == 100
+    assert results[2]["refill_detected"] is True
+    assert results[3]["daily"] == 200
+    assert results[3]["cumulative"] == 200
+    assert results[3]["status"] == "VALID"
+    assert results[3]["daily_coverage_complete"] is False
+    assert state["cumulative_coverage_complete"] is False
+
+
+def test_incomplete_feed_coverage_does_not_publish_daily_consumption_or_fulfillment(
+    tmp_path,
+):
+    store = analytics.HistoryStore(tmp_path, "dry_run", "dry-run")
+    outputs_by_inventory = []
+    state = None
+    for offset, inventory in ((0, 1000), (60, 900), (120, 1400), (180, 1300)):
+        _, outputs, state, _ = analytics.process_snapshot(
+            sample_values(feed_inventory_g=inventory),
+            mode="dry-run",
+            store=store,
+            processing_timestamp=FEED_START + timedelta(minutes=offset),
+            target_per_bird_g=100,
+            target_age_days=21,
+            target_source="documented test target",
+        )
+        store.save_state(state)
+        outputs_by_inventory.append(outputs)
+
+    assert outputs_by_inventory[1]["v11"] == 100
+    assert "v11" not in outputs_by_inventory[2]
+    assert "v11" not in outputs_by_inventory[3]
+    assert "v24" not in outputs_by_inventory[3]
+    assert "v25" not in outputs_by_inventory[3]
+    assert state["cumulative_disappearance_g"] == 200
+
+
+def test_feed_missing_and_invalid_intervals_preserve_only_observed_subtotals():
+    state = {}
+    analytics._feed_state_update(state, 1000, FEED_START)
+    analytics._feed_state_update(state, 900, FEED_START + timedelta(hours=1))
+    missing = analytics._feed_state_update(
+        state, None, FEED_START + timedelta(hours=2)
+    )
+    assert missing["cumulative"] == 100
+    assert missing["daily_coverage_complete"] is False
+
+    assert analytics._feed_state_update(
+        state, 800, FEED_START + timedelta(hours=3)
+    )["status"] == "INSUFFICIENT DATA"
+    resumed = analytics._feed_state_update(
+        state, 700, FEED_START + timedelta(hours=4)
+    )
+    assert resumed["daily"] == 200
+    assert resumed["cumulative"] == 200
+    assert resumed["daily_coverage_complete"] is False
+
+    state["daily_disappearance_g"] = 150
+    state["cumulative_disappearance_g"] = 500
+    state["last_feed_inventory_g"] = 10000
+    state["last_feed_observed_inventory_g"] = 10000
+    state["last_feed_observation_timestamp"] = (
+        FEED_START + timedelta(hours=5)
+    ).isoformat()
+    state["feed_tracking_valid"] = True
+    invalid = analytics._feed_state_update(
+        state, 6000, FEED_START + timedelta(hours=6)
+    )
+    assert invalid["status"] == "INVALID"
+    assert invalid["daily"] == 150
+    assert invalid["cumulative"] == 500
+
+
+def test_feed_large_gap_does_not_invent_disappearance():
+    state = {}
+    analytics._feed_state_update(state, 1000, FEED_START)
+    analytics._feed_state_update(state, 900, FEED_START + timedelta(hours=1))
+
+    gap = analytics._feed_state_update(
+        state, 800, FEED_START + timedelta(hours=26)
+    )
+    assert gap["status"] == "INSUFFICIENT DATA"
+    assert gap["cumulative"] == 100
+
+    resumed = analytics._feed_state_update(
+        state, 700, FEED_START + timedelta(hours=27)
+    )
+    assert resumed["cumulative"] == 200
+    assert resumed["daily_coverage_complete"] is False
+
+
+def test_feed_jakarta_midnight_rollover_preserves_cycle_subtotal(tmp_path):
+    store = analytics.HistoryStore(tmp_path, "prototype", "integration-test")
+    previous_day = datetime(2026, 12, 1, 16, 0, tzinfo=UTC)
+    state = {
+        "daily_date": "2026-12-01",
+        "last_feed_inventory_g": 900,
+        "last_feed_observed_inventory_g": 900,
+        "last_feed_observation_timestamp": previous_day.isoformat(),
+        "feed_tracking_valid": True,
+        "daily_disappearance_g": 100,
+        "cumulative_disappearance_g": 300,
+        "daily_coverage_complete": True,
+        "cumulative_coverage_complete": False,
+    }
+
+    analytics._roll_daily_state(
+        store,
+        state,
+        datetime(2026, 12, 2, 0, 5, tzinfo=analytics.TZ_JAKARTA).date(),
+        "prototype",
+        "integration-test",
+        NOW.isoformat(),
+    )
+    crossing = analytics._feed_state_update(
+        state, 800, datetime(2026, 12, 1, 17, 5, tzinfo=UTC)
+    )
+
+    assert crossing["status"] == "INSUFFICIENT DATA"
+    assert crossing["cumulative"] == 300
     assert state["daily_disappearance_g"] is None
-    assert analytics._feed_state_update(state, None)["status"] == "MISSING"
+    assert state["cumulative_disappearance_g"] == 300
+    with store.daily.open(newline="", encoding="utf-8") as source:
+        daily = next(csv.DictReader(source))
+    assert daily["daily_feed_disappearance_g"] == "100"
+
+
+def test_feed_out_of_order_and_duplicate_samples_do_not_change_totals():
+    state = {}
+    t0 = FEED_START
+    analytics._feed_state_update(state, 1000, t0)
+    accepted = analytics._feed_state_update(state, 900, t0 + timedelta(hours=1))
+    duplicate = analytics._feed_state_update(state, 900, t0 + timedelta(hours=1))
+    conflicting = analytics._feed_state_update(
+        state, 850, t0 + timedelta(hours=1)
+    )
+    out_of_order = analytics._feed_state_update(
+        state, 800, t0 + timedelta(minutes=30)
+    )
+
+    assert accepted["cumulative"] == 100
+    assert duplicate["status"] == "DUPLICATE"
+    assert conflicting["status"] == "CONFLICTING TIMESTAMP"
+    assert out_of_order["status"] == "OUT OF ORDER"
+    assert state["cumulative_disappearance_g"] == 100
+
+    analytics._feed_state_update(state, 800, t0 + timedelta(hours=2))
+    resumed = analytics._feed_state_update(
+        state, 700, t0 + timedelta(hours=3)
+    )
+    assert resumed["cumulative"] == 200
+
+
+def test_feed_state_survives_process_restart_without_resetting_known_totals(tmp_path):
+    store = analytics.HistoryStore(tmp_path, "prototype", "integration-test")
+    state = {}
+    analytics._feed_state_update(state, 1000, FEED_START)
+    analytics._feed_state_update(state, 900, FEED_START + timedelta(hours=1))
+    store.save_state(state)
+
+    recovered = store.load_state()
+    result = analytics._feed_state_update(
+        recovered, 800, FEED_START + timedelta(hours=2)
+    )
+
+    assert result["cumulative"] == 200
+    assert recovered["daily_disappearance_g"] == 200
 
 
 def test_valid_inventory_input_does_not_claim_consumption_on_baseline(tmp_path):
@@ -182,12 +463,20 @@ def test_feed_noise_boundary_and_cross_day_gap_do_not_become_consumption():
 
 
 def test_large_feed_change_is_invalid_not_consumption():
-    state = {"last_feed_inventory_g": 10000, "feed_tracking_valid": True,
-             "daily_disappearance_g": None,
-             "cumulative_disappearance_g": None}
-    result = analytics._feed_state_update(state, 6000)
+    state = {
+        "last_feed_inventory_g": 10000,
+        "last_feed_observed_inventory_g": 10000,
+        "last_feed_observation_timestamp": FEED_START.isoformat(),
+        "feed_tracking_valid": True,
+        "daily_disappearance_g": 50,
+        "cumulative_disappearance_g": 100,
+    }
+    result = analytics._feed_state_update(
+        state, 6000, FEED_START + timedelta(minutes=5)
+    )
     assert result["status"] == "INVALID"
-    assert state["daily_disappearance_g"] is None
+    assert state["daily_disappearance_g"] == 50
+    assert state["cumulative_disappearance_g"] == 100
 
 
 @pytest.mark.parametrize(
@@ -228,12 +517,17 @@ def test_feed_fulfillment_and_remaining_requirement():
 
 
 def test_adg_fcr_and_performance_index_require_valid_positive_denominators():
+    assert analytics.calculate_adg(500, 850, 7) == 50.0
+    assert analytics.calculate_adg(850, 850, 7) == 0.0
     assert analytics.calculate_adg(700, 900, 7) == 28.571
     assert analytics.calculate_adg(900, 700, 7) is None
     assert analytics.calculate_adg(700, 900, 0) is None
+    assert analytics.calculate_adg(None, 900, 7) is None
     assert analytics.calculate_cumulative_fcr(10000, 9000) == 1.1111
+    assert analytics.calculate_cumulative_fcr(700, 350) == 2.0
     assert analytics.calculate_cumulative_fcr(0, 9000) is None
     assert analytics.calculate_performance_index(90, 1500, 35, 1.5) == 257.143
+    assert analytics.calculate_performance_index(95, 2000, 35, 1.6) == 339.286
     assert analytics.calculate_performance_index(90, 0, 35, 1.5) is None
 
 
@@ -260,7 +554,38 @@ def test_actual_performance_pipeline_requires_weight_contract_and_cumulative_fee
     assert "v14" not in outputs[1]
     assert "v13" in outputs[2]
     assert "v14" in outputs[2]
-    assert "v15" in outputs[2]
+    assert "v15" not in outputs[2]
+    record, _, _, _ = analytics.process_snapshot(
+        sample_values(weight_g=780, feed_inventory_g=970),
+        mode="integration-test",
+        store=store,
+        processing_timestamp=NOW + timedelta(hours=3),
+        weight_contract_id=analytics.WEIGHT_SAMPLING_CONTRACT_ID,
+        confirm_representative_weight=True,
+        confirm_freshness=True,
+    )
+    assert record["validity"]["actual_cumulative_fcr"] == "VALID"
+    assert record["validity"]["performance_index"] == "INSUFFICIENT DATA"
+
+
+def test_zero_gain_is_distinguished_from_missing_performance_data(tmp_path):
+    store = analytics.HistoryStore(tmp_path, "prototype", "integration-test")
+    for offset, inventory in ((0, 1000), (60, 990)):
+        record, _, state, _ = analytics.process_snapshot(
+            sample_values(weight_g=750, feed_inventory_g=inventory),
+            mode="integration-test",
+            store=store,
+            processing_timestamp=FEED_START + timedelta(minutes=offset),
+            weight_contract_id=analytics.WEIGHT_SAMPLING_CONTRACT_ID,
+            confirm_representative_weight=True,
+            confirm_freshness=True,
+        )
+        store.save_state(state)
+
+    assert record["validity"]["actual_adg_g_per_day"] == "VALID"
+    assert record["outputs"]["v13"] == 0.0
+    assert record["validity"]["actual_cumulative_fcr"] == "NO POSITIVE WEIGHT GAIN"
+    assert record["validity"]["performance_index"] == "NO POSITIVE WEIGHT GAIN"
 
 
 def test_missing_invalid_and_inconsistent_inputs_are_not_zero_filled():
@@ -504,6 +829,32 @@ def test_forecast_evaluation_scores_only_verified_horizon_pairs():
     assert result["horizon_minutes"] == 30
 
 
+def test_forecast_evaluation_excludes_conflicting_duplicate_timestamps():
+    rows = []
+    for index in range(20):
+        issued_at = NOW + timedelta(hours=index)
+        actual_at = issued_at + timedelta(minutes=30)
+        rows.extend(
+            [
+                _forecast_evaluation_row(
+                    issued_at, temperature=25.0, forecast=28.0
+                ),
+                _forecast_evaluation_row(actual_at, temperature=27.0),
+            ]
+        )
+    rows.append(
+        _forecast_evaluation_row(
+            NOW + timedelta(minutes=30), temperature=29.0
+        )
+    )
+
+    result = analytics.evaluate_temperature_forecast_history(rows)
+
+    assert result["paired_observations"] == 19
+    assert result["status"] == "INSUFFICIENT DATA"
+    assert result["mae_c"] is None
+
+
 def test_forecast_evaluation_excludes_proxy_and_simulation_rows():
     rows = [
         {
@@ -634,6 +985,8 @@ def test_incomplete_performance_daily_history_does_not_validate_consumption():
         "mortality": 0,
         "initial_weight_g": 42.0,
         "cumulative_feed_per_bird_g": cumulative["cumulative_feed_per_bird_g"],
+        "cumulative_feed_status": cumulative["status"],
+        "cumulative_feed_days": cumulative.get("days_processed"),
         "daily_history_complete": daily_validation["daily_history_complete"],
         "source": "SIMULATION",
     }
