@@ -9,10 +9,10 @@ the cron expression is a target cadence, not a real-time guarantee.
 
 Scheduled runs only execute when the repository Actions variable
 `TELEMETRY_LOGGING_ENABLED` is exactly `true`. Keep this gate unset or `false`
-while production collection is not authorized. This offline integration does
-not change the variable or dispatch the workflow. A manual dispatch also
-requires checking `confirm_read_only_collection`. The workflow never publishes
-to Blynk datastreams or enables live predictive analytics.
+while production collection is not authorized. The source code does not set
+this variable or dispatch the workflow. A manual dispatch also requires
+checking `confirm_read_only_collection`. The workflow never publishes to
+Blynk datastreams or enables live predictive analytics.
 
 ## Architecture
 
@@ -39,6 +39,11 @@ fetch/rebase/push retries refuse to overwrite conflicting history.
 file lock on Windows and Linux. The lock is released in a `finally` block even
 when CSV persistence fails. The telemetry workflow installs this pinned
 dependency; no second platform-specific lock implementation is retained.
+Matching duplicate record IDs are idempotent; reusing an ID for different
+rows is rejected. If history append succeeds but daily-summary replacement
+fails, retrying that snapshot rebuilds the summary from history. History is
+append-only, not atomically replaced, so a process interruption during the
+append itself can still require manual inspection.
 
 ## Datastream ownership and validation
 
@@ -69,6 +74,9 @@ remain blank and their freshness is `UNKNOWN`, including when the device is
 offline. Device state is recorded separately. A successful HTTP response,
 device connectivity, or repeated value does not establish fresh measurement
 data. Value validity and freshness are separate fields.
+No stable measurement ID or source timestamp is currently supplied by the
+collector, so duplicate/conflicting source timestamps across separate polls
+cannot be resolved or safely deduplicated.
 
 Numeric validity, measurement freshness, device connectivity, and data
 classification remain separate. The logger labels missing values `MISSING`,
@@ -85,9 +93,14 @@ repeated cloud polls, not independent measurements or biological outcomes.
 `stale_count` means the number of numerically valid rows with
 `freshness_status == STALE`; it is independent of final eligibility and may
 overlap offline, simulated, or prototype counts. `unknown_freshness_count` similarly counts
-numerically valid rows without a source measurement timestamp. `invalid_count`
-counts invalid values or timestamps. These are quality-dimension counts, not
-mutually exclusive categories.
+numerically valid rows without a source measurement timestamp.
+`invalid_count` counts invalid values or timestamps. These are quality-dimension
+counts, not mutually exclusive categories.
+Connectivity does not replace freshness: an offline row with an explicitly
+stale timestamp can have `device_status=OFFLINE` and
+`freshness_status=STALE`, and contributes to both counts. For ML-2 rows,
+freshness and `stale_count` refer to V37 publication age, not sensor
+measurement freshness.
 
 For ML-2 outputs, V37 is treated only as the prediction publication time used
 to assess prediction freshness; it is never copied into
@@ -101,7 +114,10 @@ Numeric `value_status` remains independent of prediction availability.
 Simulation/prototype predictions and offline records are never eligible.
 Even a complete ML-2 publication remains `UNKNOWN_SOURCE` without verified
 input provenance; a prediction is not a biological measurement and is not
-promoted to `VALIDATED`.
+promoted to `VALIDATED`. Blynk does not provide a verified atomic
+multi-datastream transaction here, so a concurrent `getAll` or another writer
+may observe a mixed set of values despite the V35 completion marker. The
+marker is a conservative gate, not an atomicity guarantee.
 
 `validated_*` aggregates require verified source timestamps, online status,
 actual provenance, and valid mapped values. Blynk `getAll` currently provides

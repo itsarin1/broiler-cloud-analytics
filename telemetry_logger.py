@@ -339,6 +339,14 @@ def _pin_key(pin):
     return pin.lower()
 
 
+def _same_datastream_value(left, right):
+    if isinstance(left, bool) or isinstance(right, bool):
+        return isinstance(left, bool) and isinstance(right, bool) and left == right
+    if isinstance(left, (int, float)) and isinstance(right, (int, float)):
+        return left == right
+    return type(left) is type(right) and left == right
+
+
 def _value_status(pin, value, snapshot_values=None):
     key = _pin_key(pin)
     if key not in PIN_METADATA:
@@ -500,7 +508,9 @@ def build_snapshot(
     for pin, value in sorted((values or {}).items()):
         key = _pin_key(pin)
 
-        if key in canonical_values and canonical_values[key] != value:
+        if key in canonical_values and not _same_datastream_value(
+            canonical_values[key], value
+        ):
             raise ValueError(f"Conflicting values for datastream {key}")
 
         canonical_values[key] = value
@@ -717,6 +727,20 @@ def _aggregate_daily(history_rows):
     return summaries
 
 
+def _csv_record_matches(existing, expected):
+    for field in CSV_FIELDS:
+        existing_value = existing.get(field)
+        expected_value = expected.get(field)
+        existing_value = "" if existing_value is None else str(existing_value)
+        expected_value = "" if expected_value is None else str(expected_value)
+        if field == "pin":
+            existing_value = _pin_key(existing_value)
+            expected_value = _pin_key(expected_value)
+        if existing_value != expected_value:
+            return False
+    return True
+
+
 class TelemetryStore:
     def __init__(self, data_dir):
         self.data_dir = Path(data_dir)
@@ -731,21 +755,59 @@ class TelemetryStore:
         with self.history_path.open(encoding="utf-8", newline="") as source:
             return list(csv.DictReader(source))
 
+    def _append_history(self, rows):
+        if not rows:
+            return
+        write_header = (
+            not self.history_path.exists()
+            or self.history_path.stat().st_size == 0
+        )
+        with self.history_path.open("a", encoding="utf-8", newline="") as target:
+            writer = csv.DictWriter(target, fieldnames=CSV_FIELDS)
+            if write_header:
+                writer.writeheader()
+            writer.writerows(rows)
+
     def persist(self, snapshot):
         with self.lock_path.open("a+", encoding="utf-8") as lock_file:
             portalocker.lock(lock_file, portalocker.LOCK_EX)
             try:
                 existing = self._read_history()
                 record_id = snapshot["record_id"]
-                if any(row["record_id"] == record_id for row in existing):
-                    self._write_daily(existing)
-                    return False
-                write_header = not self.history_path.exists() or self.history_path.stat().st_size == 0
-                with self.history_path.open("a", encoding="utf-8", newline="") as target:
-                    writer = csv.DictWriter(target, fieldnames=CSV_FIELDS)
-                    if write_header:
-                        writer.writeheader()
-                    writer.writerows(snapshot["datastreams"])
+                existing_record = [
+                    row for row in existing if row.get("record_id") == record_id
+                ]
+                if existing_record:
+                    expected_by_pin = {
+                        _pin_key(row["pin"]): row
+                        for row in snapshot["datastreams"]
+                    }
+                    existing_by_pin = {}
+                    for row in existing_record:
+                        pin = _pin_key(row.get("pin", ""))
+                        expected = expected_by_pin.get(pin)
+                        if (
+                            expected is None
+                            or pin in existing_by_pin
+                            or not _csv_record_matches(row, expected)
+                        ):
+                            raise ValueError(
+                                f"Conflicting telemetry snapshot for record_id {record_id}"
+                            )
+                        existing_by_pin[pin] = row
+                    missing = [
+                        row
+                        for row in snapshot["datastreams"]
+                        if _pin_key(row["pin"]) not in existing_by_pin
+                    ]
+                    if not missing:
+                        self._write_daily(existing)
+                        return False
+                    self._append_history(missing)
+                    self._write_daily(existing + missing)
+                    return True
+
+                self._append_history(snapshot["datastreams"])
                 self._write_daily(existing + snapshot["datastreams"])
                 return True
             finally:

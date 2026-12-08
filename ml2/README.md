@@ -63,7 +63,10 @@ proof: it also requires a recent timezone-aware V37 and a complete set of
 status-required outputs. V37 is publication time, not sensor measurement
 time. Because the logger cannot verify the provenance/freshness of the V3
 input from Blynk, even a coherent prediction is not included in validated
-biological-measurement aggregates.
+biological-measurement aggregates. Blynk does not provide an atomic
+multi-datastream transaction, so the RUNNING/final-status sequence reduces
+but cannot eliminate mixed snapshots seen by concurrent readers or writers.
+It is a conservative publication marker, not a transaction guarantee.
 
 ### Input freshness
 

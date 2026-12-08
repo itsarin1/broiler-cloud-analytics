@@ -286,6 +286,29 @@ class SnapshotTests(unittest.TestCase):
         self.assertEqual(values["v2"]["freshness_status"], "INVALID")
         self.assertEqual(values["v2"]["record_status"], "INVALID_TIMESTAMP")
 
+    def test_naive_and_malformed_source_timestamps_are_invalid(self):
+        record = build_snapshot(
+            {"v0": 25, "v1": 60},
+            NOW,
+            device_connected=True,
+            source_measurement_timestamps={
+                "v0": "2026-12-08T02:58:00",
+                "v1": "not-a-timestamp",
+            },
+        )
+        values = {row["pin"]: row for row in record["datastreams"]}
+        for pin in ("v0", "v1"):
+            self.assertEqual(values[pin]["freshness_status"], "INVALID")
+            self.assertEqual(values[pin]["record_status"], "INVALID_TIMESTAMP")
+
+    def test_naive_collection_timestamp_is_rejected(self):
+        with self.assertRaisesRegex(ValueError, "must include a timezone"):
+            build_snapshot(
+                {"v0": 25},
+                datetime(2026, 12, 8, 3, 0),
+                device_connected=True,
+            )
+
     def test_uppercase_source_timestamp_mapping_is_normalized(self):
         source_timestamp = (
             NOW - timedelta(minutes=2)
@@ -385,14 +408,8 @@ class SnapshotTests(unittest.TestCase):
                 device_connected=True,
                 run_id="same-run",
             )
-            second = build_snapshot(
-                {"v0": 28},
-                NOW.replace(minute=5),
-                device_connected=True,
-                run_id="same-run",
-            )
             self.assertTrue(store.persist(first))
-            self.assertFalse(store.persist(second))
+            self.assertFalse(store.persist(first))
             with (Path(temp_dir) / "history_v1.csv").open(
                 encoding="utf-8", newline=""
             ) as source:
@@ -410,6 +427,97 @@ class SnapshotTests(unittest.TestCase):
             self.assertEqual(temp_summary["validated_fresh_count"], "0")
             self.assertEqual(temp_summary["validated_mean_json"], "")
             self.assertEqual(temp_summary["observed_poll_mean_json"], "25.0")
+
+    def test_conflicting_snapshot_reusing_record_id_is_rejected(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            store = TelemetryStore(temp_dir)
+            first = build_snapshot(
+                {"v0": 25},
+                NOW,
+                device_connected=True,
+                run_id="reused-run",
+            )
+            conflict = build_snapshot(
+                {"v0": 28},
+                NOW.replace(minute=5),
+                device_connected=True,
+                run_id="reused-run",
+            )
+            self.assertTrue(store.persist(first))
+            with self.assertRaisesRegex(ValueError, "Conflicting telemetry snapshot"):
+                store.persist(conflict)
+            with (Path(temp_dir) / "history_v1.csv").open(
+                encoding="utf-8", newline=""
+            ) as source:
+                rows = list(csv.DictReader(source))
+            self.assertEqual(len(rows), len(first["datastreams"]))
+            value = next(row["value_json"] for row in rows if row["pin"] == "v0")
+            self.assertEqual(value, "25")
+
+    def test_retry_rebuilds_summary_after_history_append_succeeded(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            store = TelemetryStore(temp_dir)
+            snapshot = build_snapshot(
+                {"v0": 25},
+                NOW,
+                device_connected=True,
+                run_id="summary-recovery",
+            )
+            original_write_daily = store._write_daily
+            calls = 0
+
+            def fail_once(rows):
+                nonlocal calls
+                calls += 1
+                if calls == 1:
+                    raise OSError("simulated summary write interruption")
+                original_write_daily(rows)
+
+            store._write_daily = fail_once
+            with self.assertRaises(OSError):
+                store.persist(snapshot)
+            self.assertTrue((Path(temp_dir) / "history_v1.csv").exists())
+            self.assertFalse((Path(temp_dir) / "daily_summary_v1.csv").exists())
+
+            store._write_daily = original_write_daily
+            self.assertFalse(store.persist(snapshot))
+            with (Path(temp_dir) / "daily_summary_v1.csv").open(
+                encoding="utf-8", newline=""
+            ) as source:
+                summaries = list(csv.DictReader(source))
+            self.assertEqual(len(summaries), len(snapshot["datastreams"]))
+
+    def test_retry_completes_snapshot_after_interrupted_row_append(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            store = TelemetryStore(temp_dir)
+            snapshot = build_snapshot(
+                {"v0": 25},
+                NOW,
+                device_connected=True,
+                run_id="partial-append-recovery",
+            )
+            original_append = store._append_history
+
+            def append_partial_then_fail(rows):
+                original_append(rows[:3])
+                raise OSError("simulated history append interruption")
+
+            store._append_history = append_partial_then_fail
+            with self.assertRaises(OSError):
+                store.persist(snapshot)
+
+            store._append_history = original_append
+            self.assertTrue(store.persist(snapshot))
+            with (Path(temp_dir) / "history_v1.csv").open(
+                encoding="utf-8", newline=""
+            ) as source:
+                history = list(csv.DictReader(source))
+            with (Path(temp_dir) / "daily_summary_v1.csv").open(
+                encoding="utf-8", newline=""
+            ) as source:
+                summaries = list(csv.DictReader(source))
+            self.assertEqual(len(history), len(snapshot["datastreams"]))
+            self.assertEqual(len(summaries), len(snapshot["datastreams"]))
 
     def test_concurrent_duplicate_writes_do_not_duplicate_history(self):
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -803,6 +911,34 @@ class PinNormalizationTests(unittest.TestCase):
                 NOW,
                 device_connected=True,
             )
+
+    def test_duplicate_pin_values_compare_boolean_and_numeric_types_safely(self):
+        record = build_snapshot(
+            {"V0": 25, "v0": 25.0},
+            NOW,
+            device_connected=True,
+        )
+        self.assertEqual(len(record["datastreams"]), 42)
+        with self.assertRaises(ValueError):
+            build_snapshot(
+                {"V0": True, "v0": 1},
+                NOW,
+                device_connected=True,
+            )
+
+    def test_daily_summary_normalizes_legacy_uppercase_pin_names(self):
+        record = build_snapshot(
+            {"v0": 25},
+            NOW,
+            device_connected=True,
+        )["datastreams"]
+        row = next(item for item in record if item["pin"] == "v0")
+        row["pin"] = "V0"
+
+        summary = _aggregate_daily([row])
+
+        self.assertEqual(summary[0]["pin"], "v0")
+        self.assertEqual(summary[0]["snapshot_count"], 1)
 
     def test_uppercase_ml2_status_is_classified(self):
         record = build_snapshot(
