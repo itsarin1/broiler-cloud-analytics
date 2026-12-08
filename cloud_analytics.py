@@ -28,6 +28,10 @@ FEED_NOISE_G = 3.0
 FEED_MAX_DELTA_G = 3000.0
 FEED_MAX_INTERVAL = timedelta(hours=24)
 WEIGHT_SAMPLING_CONTRACT_ID = "operator-confirmed-flock-mean-v1"
+FORECAST_EVALUATION_HORIZON = timedelta(minutes=30)
+FORECAST_EVALUATION_TOLERANCE = timedelta(minutes=5)
+FORECAST_EVALUATION_MIN_PAIRS = 20
+FORECAST_EVALUATION_MAX_MAE_C = 1.5
 
 INPUT_PINS = {
     "temperature_c": "v0",
@@ -339,6 +343,109 @@ def calculate_performance_index(survival_pct, average_weight_g, age_days, cumula
         return None
     result = survival * (weight / 1000.0) * 100.0 / (age * fcr)
     return round(result, 3) if math.isfinite(result) and result >= 0 else None
+
+
+def evaluate_temperature_forecast_history(rows):
+    """Score only verified actual measurements at the configured forecast horizon."""
+    measurements = {}
+    forecasts = {}
+    for row in rows:
+        if (
+            row.get("source") != "actual"
+            or row.get("execution_mode") != "live"
+            or row.get("timestamp_basis") != "source_measurement"
+        ):
+            continue
+        timestamp = parse_timestamp(row.get("measurement_timestamp"))
+        if timestamp is None:
+            continue
+        try:
+            inputs = json.loads(row.get("inputs_json", "{}"))
+            outputs = json.loads(row.get("outputs_json", "{}"))
+            validity = json.loads(row.get("validity_json", "{}"))
+        except (TypeError, ValueError):
+            continue
+        if not all(isinstance(item, dict) for item in (inputs, outputs, validity)):
+            continue
+        if validity.get("measurement_timestamp") != "VALID":
+            continue
+        temperature, temperature_status = validate_value(
+            "temperature_c", inputs.get("temperature_c")
+        )
+        if temperature_status == "VALID" and validity.get("temperature_c") == "VALID":
+            measurements[timestamp] = temperature
+        forecast = _finite_number(outputs.get("v17"))
+        if (
+            forecast is not None
+            and 0 <= forecast <= 60
+            and validity.get("temperature_forecast") == "VALID"
+        ):
+            forecasts[timestamp] = forecast
+
+    used_measurements = set()
+    errors = []
+    for issued_at, forecast in sorted(forecasts.items()):
+        target_time = issued_at + FORECAST_EVALUATION_HORIZON
+        candidates = [
+            timestamp
+            for timestamp in measurements
+            if timestamp not in used_measurements
+            and abs(timestamp - target_time) <= FORECAST_EVALUATION_TOLERANCE
+        ]
+        if not candidates:
+            continue
+        actual_time = min(
+            candidates, key=lambda value: (abs(value - target_time), value)
+        )
+        used_measurements.add(actual_time)
+        errors.append(abs(forecast - measurements[actual_time]))
+
+    result = {
+        "status": "INSUFFICIENT DATA",
+        "paired_observations": len(errors),
+        "required_observations": FORECAST_EVALUATION_MIN_PAIRS,
+        "horizon_minutes": FORECAST_EVALUATION_HORIZON.total_seconds() / 60,
+        "timestamp_tolerance_minutes": FORECAST_EVALUATION_TOLERANCE.total_seconds() / 60,
+        "mae_c": None,
+        "target_mae_c": FORECAST_EVALUATION_MAX_MAE_C,
+    }
+    if len(errors) >= FORECAST_EVALUATION_MIN_PAIRS:
+        mae = sum(errors) / len(errors)
+        result["mae_c"] = round(mae, 3)
+        result["status"] = (
+            "PASS" if mae <= FORECAST_EVALUATION_MAX_MAE_C else "FAIL"
+        )
+    return result
+
+
+def build_shadow_early_warning(inputs, outputs, validity):
+    """Report temperature trend only; this is not a calibrated risk alert."""
+    temperature, temperature_status = validate_value(
+        "temperature_c", inputs.get("temperature_c")
+    )
+    forecast = _finite_number(outputs.get("v17"))
+    if (
+        temperature_status != "VALID"
+        or forecast is None
+        or not 0 <= forecast <= 60
+        or validity.get("temperature_forecast") != "VALID"
+    ):
+        return {
+            "mode": "SHADOW ONLY",
+            "status": "INSUFFICIENT DATA",
+            "temperature_change_c": None,
+            "risk_threshold": "NOT CONFIGURED",
+            "publication": "NOT PUBLISHED",
+        }
+    change = round(forecast - temperature, 2)
+    trend = "RISING" if change > 0 else "FALLING" if change < 0 else "STABLE"
+    return {
+        "mode": "SHADOW ONLY",
+        "status": f"{trend} TEMPERATURE TREND",
+        "temperature_change_c": change,
+        "risk_threshold": "NOT CONFIGURED",
+        "publication": "NOT PUBLISHED",
+    }
 
 
 def _safe_host(value):
@@ -1227,6 +1334,60 @@ def _store_for_mode(data_root, mode):
     return HistoryStore(data_root, source, mode)
 
 
+def run_performance_offline_reference():
+    """Run the existing Performance Analytics pipeline against its labelled fixtures."""
+    import pandas as pd
+
+    from performance import performance_analytics as performance
+
+    root = Path(__file__).resolve().parent / "performance"
+    reference_dir = root / "reference_data"
+    test_dir = root / "test_data"
+    performance.load_reference_data(
+        reference_dir / "cobb500_performance_targets.csv"
+    )
+    weight_history = pd.read_csv(
+        test_dir / "weight_history_simulation.csv", parse_dates=["timestamp"]
+    )
+    daily_feed = pd.read_csv(
+        test_dir / "daily_feed_history_simulation.csv", parse_dates=["timestamp"]
+    )
+    cumulative_history = pd.read_csv(
+        test_dir / "cumulative_feed_history_simulation.csv", parse_dates=["date"]
+    )
+    cumulative = performance.calculate_cumulative_feed(
+        cumulative_history,
+        expected_age=21,
+        expected_flock_id="SIAIYAM-DEMO-001",
+        expected_source="SIMULATION",
+        expected_population=10,
+    )
+    if cumulative["status"] != "VALID":
+        raise AnalyticsError("Performance Analytics simulation history is invalid.")
+    config = {
+        "flock_id": "SIAIYAM-DEMO-001",
+        "age_days": 21,
+        "sex": "male",
+        "initial_population": 10,
+        "mortality": 0,
+        "initial_weight_g": 42.0,
+        "cumulative_feed_per_bird_g": cumulative["cumulative_feed_per_bird_g"],
+        "daily_history_complete": True,
+        "source": "SIMULATION",
+    }
+    outputs, status = performance.run_cloud_analytics(
+        config, weight_history, daily_feed
+    )
+    return {
+        "execution_mode": "performance-offline",
+        "source": "SIMULATION",
+        "execution_status": "SIMULATION / DEMO",
+        "publication_status": "NOT PUBLISHED",
+        "outputs": outputs,
+        "status": status,
+    }
+
+
 def _summarize(record, publication_status, error=""):
     return {
         "execution_mode": record["execution_mode"],
@@ -1239,6 +1400,9 @@ def _summarize(record, publication_status, error=""):
         "measurement_timestamp": record["measurement_timestamp"],
         "validity": record["validity"],
         "outputs": record["outputs"],
+        "shadow_early_warning": build_shadow_early_warning(
+            record["inputs"], record["outputs"], record["validity"]
+        ),
         "error": error,
     }
 
@@ -1552,7 +1716,13 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description="Cloud Analytics for Broiler IoT")
     parser.add_argument(
         "--mode",
-        choices=("dry-run", "integration-test", "environmental-test", "live"),
+        choices=(
+            "dry-run",
+            "integration-test",
+            "environmental-test",
+            "live",
+            "performance-offline",
+        ),
         default="dry-run",
     )
     parser.add_argument("--data-root", default="data/cloud_analytics")
@@ -1561,9 +1731,17 @@ def main(argv=None):
     parser.add_argument("--confirm-representative-weight", action="store_true")
     parser.add_argument("--merge-prototype-artifact")
     parser.add_argument("--merge-environmental-artifact")
+    parser.add_argument("--evaluate-temperature-forecast")
     parser.add_argument("--target-directory", default="data/cloud_analytics")
     args = parser.parse_args(argv)
     try:
+        if args.evaluate_temperature_forecast:
+            history_path = Path(args.evaluate_temperature_forecast)
+            if not history_path.is_file():
+                raise AnalyticsError("Forecast evaluation history file does not exist.")
+            rows = HistoryStore._read_csv(history_path, OBSERVATION_COLUMNS)
+            print(json.dumps(evaluate_temperature_forecast_history(rows)))
+            return 0
         if args.merge_prototype_artifact:
             count = merge_prototype_artifact(
                 args.merge_prototype_artifact, args.target_directory
@@ -1575,6 +1753,9 @@ def main(argv=None):
                 args.merge_environmental_artifact, args.target_directory
             )
             print(json.dumps({"merged_environmental_records": count}))
+            return 0
+        if args.mode == "performance-offline":
+            print(json.dumps(run_performance_offline_reference(), allow_nan=False))
             return 0
         result = execute(
             args.mode,

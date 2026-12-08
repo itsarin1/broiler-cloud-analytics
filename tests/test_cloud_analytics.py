@@ -452,6 +452,131 @@ def test_dry_run_never_constructs_blynk_client_and_is_separate(tmp_path):
     assert latest["inputs"]["temperature_c"] == 25
     assert latest["publication_status"] == "NOT PUBLISHED"
     assert not (tmp_path / "actual").exists()
+    assert result["shadow_early_warning"]["mode"] == "SHADOW ONLY"
+    assert result["shadow_early_warning"]["publication"] == "NOT PUBLISHED"
+
+
+def _forecast_evaluation_row(timestamp, *, temperature, forecast=None):
+    return {
+        "source": "actual",
+        "execution_mode": "live",
+        "timestamp_basis": "source_measurement",
+        "measurement_timestamp": timestamp.isoformat(),
+        "inputs_json": json.dumps({"temperature_c": temperature}),
+        "outputs_json": json.dumps(
+            {"v17": forecast} if forecast is not None else {}
+        ),
+        "validity_json": json.dumps(
+            {
+                "temperature_c": "VALID",
+                "measurement_timestamp": "VALID",
+                "temperature_forecast": "VALID" if forecast is not None else "MISSING",
+            }
+        ),
+    }
+
+
+def test_forecast_evaluation_scores_only_verified_horizon_pairs():
+    rows = []
+    for index in range(20):
+        issued_at = NOW + timedelta(hours=index)
+        rows.append(
+            _forecast_evaluation_row(
+                issued_at, temperature=25.0, forecast=28.0
+            )
+        )
+        rows.append(
+            _forecast_evaluation_row(
+                issued_at + timedelta(minutes=30), temperature=27.0
+            )
+        )
+
+    result = analytics.evaluate_temperature_forecast_history(rows)
+
+    assert result["paired_observations"] == 20
+    assert result["mae_c"] == 1.0
+    assert result["status"] == "PASS"
+    assert result["horizon_minutes"] == 30
+
+
+def test_forecast_evaluation_excludes_proxy_and_simulation_rows():
+    rows = [
+        {
+            **_forecast_evaluation_row(
+                NOW, temperature=25.0, forecast=28.0
+            ),
+            "source": "environmental_test",
+            "execution_mode": "environmental-test",
+            "timestamp_basis": "manual_confirmation_processing_proxy",
+        },
+        {
+            **_forecast_evaluation_row(
+                NOW + timedelta(minutes=30), temperature=27.0
+            ),
+            "source": "dry_run",
+            "execution_mode": "dry-run",
+            "timestamp_basis": "synthetic_fixture",
+        },
+    ]
+
+    result = analytics.evaluate_temperature_forecast_history(rows)
+
+    assert result["status"] == "INSUFFICIENT DATA"
+    assert result["paired_observations"] == 0
+    assert result["mae_c"] is None
+
+
+def test_forecast_evaluation_fails_when_mae_exceeds_initial_target():
+    rows = []
+    for index in range(20):
+        issued_at = NOW + timedelta(hours=index)
+        rows.append(
+            _forecast_evaluation_row(
+                issued_at, temperature=25.0, forecast=30.0
+            )
+        )
+        rows.append(
+            _forecast_evaluation_row(
+                issued_at + timedelta(minutes=30), temperature=27.0
+            )
+        )
+
+    result = analytics.evaluate_temperature_forecast_history(rows)
+
+    assert result["mae_c"] == 3.0
+    assert result["status"] == "FAIL"
+
+
+def test_shadow_early_warning_is_trend_only_and_never_publishes():
+    rising = analytics.build_shadow_early_warning(
+        {"temperature_c": 25},
+        {"v17": 26.5},
+        {"temperature_forecast": "VALID"},
+    )
+    insufficient = analytics.build_shadow_early_warning(
+        {"temperature_c": 25},
+        {},
+        {"temperature_forecast": "INSUFFICIENT DATA"},
+    )
+
+    assert rising["status"] == "RISING TEMPERATURE TREND"
+    assert rising["temperature_change_c"] == 1.5
+    assert rising["risk_threshold"] == "NOT CONFIGURED"
+    assert rising["publication"] == "NOT PUBLISHED"
+    assert insufficient["status"] == "INSUFFICIENT DATA"
+    assert insufficient["temperature_change_c"] is None
+
+
+def test_performance_offline_reference_uses_existing_simulation_pipeline():
+    result = analytics.run_performance_offline_reference()
+
+    assert result["source"] == "SIMULATION"
+    assert result["execution_status"] == "SIMULATION / DEMO"
+    assert result["publication_status"] == "NOT PUBLISHED"
+    assert result["status"]["source"] == "SIMULATION"
+    assert set(result["outputs"]) == {
+        "v10", "v11", "v13", "v14", "v15", "v21", "v24", "v25"
+    }
 
 
 def test_live_mode_fails_closed_before_any_client_or_request(tmp_path):

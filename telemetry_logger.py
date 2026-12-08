@@ -3,7 +3,7 @@
 
 import argparse
 import csv
-import fcntl
+from contextlib import contextmanager
 import hashlib
 import json
 import logging
@@ -19,6 +19,11 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode, urlsplit, urlunsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 from zoneinfo import ZoneInfo
+
+if os.name == "nt":
+    import msvcrt
+else:
+    import fcntl
 
 
 UTC = timezone.utc
@@ -306,6 +311,29 @@ def _parse_aware_timestamp(value):
     if parsed.tzinfo is None or parsed.utcoffset() is None:
         return None
     return parsed.astimezone(UTC)
+
+
+@contextmanager
+def _exclusive_file_lock(lock_file):
+    if os.name == "nt":
+        lock_file.seek(0, os.SEEK_END)
+        if lock_file.tell() == 0:
+            lock_file.write("0")
+            lock_file.flush()
+        lock_file.seek(0)
+        msvcrt.locking(lock_file.fileno(), msvcrt.LK_LOCK, 1)
+        try:
+            yield
+        finally:
+            lock_file.seek(0)
+            msvcrt.locking(lock_file.fileno(), msvcrt.LK_UNLCK, 1)
+        return
+
+    fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+    try:
+        yield
+    finally:
+        fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
 
 
 def _pin_key(pin):
@@ -633,8 +661,7 @@ class TelemetryStore:
 
     def persist(self, snapshot):
         with self.lock_path.open("a+", encoding="utf-8") as lock_file:
-            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
-            try:
+            with _exclusive_file_lock(lock_file):
                 existing = self._read_history()
                 record_id = snapshot["record_id"]
                 if any(row["record_id"] == record_id for row in existing):
@@ -648,8 +675,6 @@ class TelemetryStore:
                     writer.writerows(snapshot["datastreams"])
                 self._write_daily(existing + snapshot["datastreams"])
                 return True
-            finally:
-                fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
 
     def _write_daily(self, rows):
         summaries = _aggregate_daily(rows)

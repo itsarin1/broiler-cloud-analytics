@@ -257,13 +257,72 @@ The automated suite covers:
 Offline tests do not establish Blynk-template correctness, firmware timestamps,
 physical scale accuracy, biological validity, or live dashboard behavior.
 
+## Performance integration, forecast evaluation, and shadow warning
+
+The Performance Analytics module (`performance/performance_analytics.py`) is
+available as an **offline-only** option in `cloud_analytics.py`:
+
+```powershell
+python analytics.py --mode performance-offline
+```
+
+This calls the existing pipeline with its checked-in Cobb reference table and
+explicitly labelled simulation fixtures. It reports `SIMULATION / DEMO` and
+`NOT PUBLISHED`; it does not read Blynk, persist outputs as actual history, or
+replace the normal Cloud Analytics path. It reuses Performance Analytics'
+calculations rather than copying its formulas. The modules are not yet unified for
+operational history: Performance Analytics expects bird/session weight samples,
+confirmed refill records, and complete flock history; Cloud Analytics currently
+stores per-snapshot sensor values and source-specific state. Integrating those
+histories into production would require a compatible verified measurement schema,
+not inferred values from the failed load cells.
+
+The default Cloud Analytics result also carries an in-memory
+`shadow_early_warning` indicator. It reports only whether the valid +30-minute
+forecast is rising, stable, or falling relative to the current temperature. It
+has no risk threshold, does not claim thermal danger, is not persisted as
+measurement history, and cannot publish or control actuators. Forecast accuracy
+and biological risk thresholds remain unvalidated.
+
+When actual timestamped history becomes available, calculate forecast MAE without
+mixing proxy or simulation records:
+
+```powershell
+python analytics.py --evaluate-temperature-forecast data\cloud_analytics\actual\observations.csv
+```
+
+The evaluator pairs V17 forecasts with unique actual temperature observations at
+the +30-minute target, allowing at most five minutes of timestamp offset. It
+requires at least 20 verified actual pairs and reports PASS only when MAE is at
+most 1.5 °C. Only `source=actual`, `execution_mode=live`,
+`timestamp_basis=source_measurement`, and valid forecast/temperature records are
+eligible. Existing environmental test rows use manually confirmed processing
+time proxies, so they are excluded. The current repository contains no verified
+source-timestamped actual series; therefore no actual MAE is currently available.
+
+The Cloud Analytics CI installs the Python 3.12 test and ML-2 requirements, then
+runs this offline bridge without `BLYNK_TOKEN`. The separate
+`performance/requirements.txt` pins NumPy 2.4.6 and pandas 2.2.3, while
+`ml2/requirements.txt` requires NumPy 2.5.4 and pandas 3.0.6. Keep these
+environments separate; the offline bridge has been exercised with the ML-2
+environment, and the standalone Performance Analytics regression continues to
+run with its own pins.
+
 ## ESP32 recommendations and remaining blockers
 
-No firmware changes are included. For future live analytics, firmware should provide
-an authenticated, timezone-aware source timestamp for each measurement (or a
-documented synchronized snapshot timestamp), and V3 must have a representative
-sampling procedure rather than merely one scale sample. Review status/timestamp
-datastream candidates V42/V43 with the Blynk template owner before allocating them.
+No firmware changes are included. For future live analytics, firmware should
+provide a clock-synchronized, timezone-aware source timestamp for every
+measurement channel, or document and enforce an atomic snapshot timestamp. Each
+sample needs a stable measurement ID linked to its device/channel, source time,
+and any forecast or performance result derived from it. Export per-channel
+`VALID`, `MISSING`, `INVALID`, or `STALE` status; a failed sensor must not be
+encoded as numeric zero or cause valid environmental channels to be discarded.
+For scale integration, include the flock/session and sampling identity, weight
+units, and calibration/tare metadata; confirmed feed refill events must also be
+distinguishable from inventory readings. V3 still requires an approved
+representative sampling procedure rather than one arbitrary scale reading.
+Review status/timestamp datastream candidates V42/V43 with the Blynk template
+owner before allocating them.
 
 Remaining blockers: no source measurement timestamps; no approved representative-
 weight protocol or live birds; no age-specific requirement table (target remains
