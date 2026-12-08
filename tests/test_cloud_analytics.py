@@ -32,6 +32,10 @@ def test_thi_formula_and_invalid_inputs():
     assert analytics.calculate_thi(float("nan"), 50) is None
 
 
+def test_zero_age_is_valid_input():
+    assert analytics.validate_value("age_days", 0) == (0.0, "VALID")
+
+
 def test_forecast_uses_sorted_recent_samples_and_thirty_minute_horizon():
     samples = [
         {"timestamp": (NOW - timedelta(minutes=10)).isoformat(), "temperature_c": 20},

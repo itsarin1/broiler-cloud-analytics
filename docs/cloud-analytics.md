@@ -15,7 +15,7 @@ are the only history formats; no external database is used.
 | Input | V3 | Chicken-scale weight | Numeric, g | Positive, at most 10,000 g; not assumed to be a flock mean |
 | Input | V4 | Feed inventory | Numeric, g | 0–1,000,000 g |
 | Input | V12 | Mortality count | Integer, bird | 0 through initial population |
-| Input | V22 | Chicken age | Integer, day | Positive, up to 100 days |
+| Input | V22 | Chicken age | Integer, day | 0–100; age zero is valid input, though age-dependent performance calculations may remain insufficient |
 | Input | V23 | Initial population | Integer, bird | 1–100,000 |
 | Output | V10 | Representative average chicken weight | Numeric, g | Written only with the approved representative-mean contract and explicit test confirmation |
 | Output | V11 | Estimated daily feed inventory disappearance | Numeric, g/flock/day | Inventory estimate; not confirmed intake |

@@ -51,6 +51,20 @@ The source dataset contains no daily temperature, humidity, or NH3 measurements.
 
 `ml2/config.py` is the single source of truth for pin assignments. The client refuses to write any pin outside the eight ML-2 outputs. In particular, it never modifies V13/V14, ML-1 V26/V28-V30/V38-V41, or the V3/V22/V31 inputs. Prediction ranges are checked before publication. If gain is not positive, FCR is `null` in history and V33 is left unchanged; if ADG is negative, V32 is also left unchanged and V35 explains why. No invalid value is replaced with zero.
 
+Publication marks V35 `RUNNING`, writes and reads back the available numeric
+outputs, writes and verifies V37, then writes and verifies the final V35
+status. A failed write or read-back attempts to mark V35 `PARTIAL UPDATE` (or
+`API ERROR` when no prediction output was written) and verifies that status.
+If the failure status itself cannot be verified, the execution is still
+recorded as failed; existing Blynk values are not cleared or replaced with
+zero. The telemetry logger treats V32/V33 as unavailable when V35 says they
+were left unchanged, and it does not treat a successful-looking V35 alone as
+proof: it also requires a recent timezone-aware V37 and a complete set of
+status-required outputs. V37 is publication time, not sensor measurement
+time. Because the logger cannot verify the provenance/freshness of the V3
+input from Blynk, even a coherent prediction is not included in validated
+biological-measurement aggregates.
+
 ### Input freshness
 
 The current firmware does not provide an input-measurement timestamp. An online ESP32 therefore does not prove that the V3 reading is recent. Live execution requires the operator to set the `confirm_input_fresh` workflow input after manually confirming the age, weight, and sex values are current and biologically meaningful. This confirmation is a human safeguard, not automatic freshness detection. Do not use prototype-object weights as chicken measurements.
@@ -152,7 +166,7 @@ The GitHub Actions dry-run is successful, but live deployment remains subject to
 
 ## Prototype integration test
 
-The `integration-test` workflow mode reads current values directly from Blynk V3 (weight), V22 (age), and V31 (sex), applies the supplied verified models and normal validation, then publishes only ML-2 output datastreams V20, V27, V32-V37. On a successful run V35 is exactly `PROTOTYPE / TEST`; V37 is published last after the other output values have been written and verified. This mode does not write simulated inputs, production live history, actual ADG/FCR, ML-1 pins, or actuator controls.
+The `integration-test` workflow mode reads current values directly from Blynk V3 (weight), V22 (age), and V31 (sex), applies the supplied verified models and normal validation, then publishes only ML-2 output datastreams V20, V27, V32-V37. On success V35 is exactly `PROTOTYPE / TEST`; available prediction outputs are written and read back before V37, and the final V35 status is written and verified after V37. If any publication step fails, the runner records a partial/failed result and attempts to replace the in-progress status with `PARTIAL UPDATE`. This mode does not write simulated inputs, production live history, actual ADG/FCR, ML-1 pins, or actuator controls.
 
 Before dispatching, manually refresh and inspect the prototype's V3/V22/V31 values and confirm they are biologically meaningful inputs in the model's training domain. In GitHub Actions, choose `execution_mode=integration-test` and explicitly set both `confirm_prototype_inputs_fresh=true` and `authorize_prototype_publish=true`. Either confirmation left false prevents the integration command from running. The mode intentionally publishes to the configured ML-2 outputs, so use it only when that test publication is authorized. Do not hardcode expected sample readings; the workflow always reads the current Blynk datastreams.
 

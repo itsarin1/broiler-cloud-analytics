@@ -192,8 +192,6 @@ def validate_value(name, value):
         return None, "INVALID"
     if name == "weight_g" and number <= 0:
         return None, "INVALID"
-    if name == "age_days" and number <= 0:
-        return None, "INVALID"
     return number, "VALID"
 
 

@@ -2,6 +2,7 @@ import csv
 import io
 import json
 import logging
+import multiprocessing
 import tempfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
@@ -49,6 +50,17 @@ class FakeOpener:
 
 
 NOW = datetime(2026, 12, 8, 3, 0, tzinfo=timezone.utc)
+
+
+def _persist_concurrent_snapshot(data_dir, start_event, results):
+    start_event.wait(10)
+    snapshot = build_snapshot(
+        {"v0": 25},
+        NOW,
+        device_connected=True,
+        run_id="multiprocess-concurrent-run",
+    )
+    results.put(TelemetryStore(data_dir).persist(snapshot))
 
 
 class BlynkClientTests(unittest.TestCase):
@@ -173,7 +185,11 @@ class SnapshotTests(unittest.TestCase):
         )
         self.assertEqual(
             {pin for pin, item in PIN_METADATA.items() if item["category"] == "actuator"},
-            {"v5", "v6", "v7", "v8", "v9", "v18", "v19"},
+            {"v5", "v6", "v7", "v8", "v9", "v18"},
+        )
+        self.assertEqual(
+            {pin for pin, item in PIN_METADATA.items() if item["category"] == "configuration"},
+            {"v19"},
         )
         self.assertEqual(PIN_METADATA["v2"]["units"], "ADC count")
         self.assertNotIn("ppm", PIN_METADATA["v2"]["units"])
@@ -270,6 +286,37 @@ class SnapshotTests(unittest.TestCase):
         self.assertEqual(values["v2"]["freshness_status"], "INVALID")
         self.assertEqual(values["v2"]["record_status"], "INVALID_TIMESTAMP")
 
+    def test_uppercase_source_timestamp_mapping_is_normalized(self):
+        source_timestamp = (
+            NOW - timedelta(minutes=2)
+        ).astimezone(timezone(timedelta(hours=7))).isoformat()
+        record = build_snapshot(
+            {"V0": 25},
+            NOW,
+            device_connected=True,
+            source_measurement_timestamps={"V0": source_timestamp},
+        )
+        temp = next(row for row in record["datastreams"] if row["pin"] == "v0")
+        self.assertEqual(temp["freshness_status"], "FRESH")
+        self.assertEqual(
+            temp["source_measurement_timestamp_utc"],
+            (NOW - timedelta(minutes=2)).isoformat(),
+        )
+
+    def test_ml2_publication_time_is_not_a_source_measurement_timestamp(self):
+        record = build_snapshot(
+            {"v20": 900, "v27": 1200, "v32": 100, "v33": 1.2,
+             "v34": 28, "v35": "SUCCESS", "v36": 7, "v37": NOW.isoformat()},
+            NOW,
+            device_connected=True,
+            source_measurement_timestamps={"V20": NOW.isoformat()},
+        )
+        prediction = next(
+            row for row in record["datastreams"] if row["pin"] == "v20"
+        )
+        self.assertEqual(prediction["freshness_status"], "FRESH")
+        self.assertEqual(prediction["source_measurement_timestamp_utc"], "")
+
     def test_simulation_and_prototype_statuses_are_not_validated(self):
         simulated = build_snapshot(
             {"v0": 25, "v20": 800, "v35": "SIMULATION / DEMO"},
@@ -316,7 +363,7 @@ class SnapshotTests(unittest.TestCase):
                 all(row["value_json"] == "null" for row in record["datastreams"])
             )
 
-    def test_unknown_ml1_and_actuator_mappings_are_archived_not_validated(self):
+    def test_unverified_ml1_and_invalid_actuator_values_are_archived(self):
         record = build_snapshot(
             {"v26": "PEAK", "v5": "ON", "v42": 7},
             NOW,
@@ -326,7 +373,7 @@ class SnapshotTests(unittest.TestCase):
         self.assertEqual(values["v26"]["category"], "ml1")
         self.assertEqual(values["v26"]["value_status"], "UNVERIFIED")
         self.assertEqual(values["v5"]["category"], "actuator")
-        self.assertEqual(values["v5"]["value_status"], "UNVERIFIED")
+        self.assertEqual(values["v5"]["value_status"], "INVALID")
         self.assertEqual(values["v42"]["category"], "unmapped")
 
     def test_duplicate_run_is_idempotent_and_daily_summary_rebuilt(self):
@@ -383,6 +430,35 @@ class SnapshotTests(unittest.TestCase):
                 rows = list(csv.DictReader(source))
             self.assertEqual(len(rows), len(snapshot["datastreams"]))
 
+    def test_cross_process_duplicate_writes_are_serialized(self):
+        context = multiprocessing.get_context("spawn")
+        with tempfile.TemporaryDirectory() as temp_dir:
+            start_event = context.Event()
+            results = context.Queue()
+            processes = [
+                context.Process(
+                    target=_persist_concurrent_snapshot,
+                    args=(temp_dir, start_event, results),
+                )
+                for _ in range(3)
+            ]
+            try:
+                for process in processes:
+                    process.start()
+                start_event.set()
+                outcomes = [results.get(timeout=30) for _ in processes]
+                for process in processes:
+                    process.join(timeout=30)
+                    self.assertEqual(process.exitcode, 0)
+                self.assertEqual(outcomes.count(True), 1)
+                self.assertEqual(outcomes.count(False), 2)
+            finally:
+                for process in processes:
+                    if process.is_alive():
+                        process.terminate()
+                        process.join()
+                results.close()
+
     def test_file_lock_is_released_when_persistence_fails(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             store = TelemetryStore(temp_dir)
@@ -424,13 +500,14 @@ class SnapshotTests(unittest.TestCase):
 
     def test_stale_simulated_and_prototype_records_never_enter_validated_means(self):
         stale = build_snapshot(
-            {"v20": 850},
+            {
+                "v20": 850,
+                "v35": "SUCCESS",
+                "v37": "2026-12-08T02:00:00+00:00",
+            },
             NOW,
             device_connected=True,
             run_id="stale",
-            source_measurement_timestamps={
-                "v20": "2026-12-08T02:00:00+00:00"
-            },
         )["datastreams"]
         simulated = build_snapshot(
             {"v20": 27, "v35": "SIMULATION / DEMO"},
@@ -457,6 +534,295 @@ class SnapshotTests(unittest.TestCase):
         self.assertEqual(result["simulated_count"], 1)
         self.assertEqual(result["prototype_count"], 1)
         self.assertEqual(result["observed_poll_mean_json"], "")
+
+    def test_stale_count_tracks_freshness_independent_of_value_and_provenance(self):
+        stale_publication = (NOW - timedelta(minutes=11)).isoformat()
+        cases = (
+            (
+                {"v20": 850, "v37": stale_publication},
+                {},
+                True,
+            ),
+            (
+                {"v20": 10001, "v35": "SUCCESS", "v37": stale_publication,
+                 "v27": 1000, "v32": 50, "v33": 2, "v34": 28, "v36": 7},
+                {},
+                True,
+            ),
+            (
+                {"v20": None, "v35": "SUCCESS", "v37": stale_publication,
+                 "v27": 1000, "v32": 50, "v33": 2, "v34": 28, "v36": 7},
+                {},
+                True,
+            ),
+            (
+                {"v20": 850, "v35": "SIMULATION / DEMO", "v37": stale_publication},
+                {},
+                True,
+            ),
+            (
+                {"v20": 850, "v35": "PROTOTYPE / TEST", "v37": stale_publication},
+                {},
+                False,
+            ),
+            (
+                {"v20": 850, "v35": "SUCCESS", "v37": stale_publication,
+                 "v27": 1000, "v32": 50, "v33": 2, "v34": 28, "v36": 7},
+                {},
+                False,
+            ),
+        )
+        candidates = []
+        for index, (values, timestamps, connected) in enumerate(cases):
+            candidates.extend(
+                row
+                for row in build_snapshot(
+                    values,
+                    NOW,
+                    device_connected=connected,
+                    run_id=f"stale-quality-{index}",
+                    source_measurement_timestamps=timestamps,
+                )["datastreams"]
+                if row["pin"] == "v20"
+            )
+        unknown = next(
+            row
+            for row in build_snapshot(
+                {"v20": 850},
+                NOW,
+                device_connected=True,
+                run_id="unknown-freshness",
+            )["datastreams"]
+            if row["pin"] == "v20"
+        )
+        candidates.append(unknown)
+
+        result = _aggregate_daily(candidates)[0]
+
+        self.assertEqual(result["stale_count"], 4)
+        self.assertEqual(result["unknown_freshness_count"], 1)
+        self.assertEqual(result["invalid_count"], 1)
+        self.assertEqual(result["missing_count"], 1)
+        self.assertEqual(result["offline_count"], 2)
+        self.assertEqual(result["simulated_count"], 1)
+        self.assertEqual(result["prototype_count"], 1)
+        self.assertEqual(result["validated_fresh_count"], 0)
+        self.assertEqual(result["validated_mean_json"], "")
+        self.assertEqual(result["observed_poll_mean_json"], "")
+
+    def test_ml2_metrics_require_complete_success_and_fresh_publication_marker(self):
+        common = {
+            "v20": 900,
+            "v27": 1200,
+            "v32": 100,
+            "v33": 1.2,
+            "v34": 28,
+            "v36": 7,
+            "v35": "SUCCESS",
+            "v37": NOW.isoformat(),
+        }
+
+        def rows(values, connected=True):
+            return {
+                row["pin"]: row
+                for row in build_snapshot(
+                    values, NOW, device_connected=connected
+                )["datastreams"]
+            }
+
+        complete = rows(common)
+        for pin in ("v20", "v27", "v32", "v33", "v34", "v36"):
+            self.assertEqual(complete[pin]["value_status"], "VALID")
+            self.assertEqual(complete[pin]["freshness_status"], "FRESH")
+            self.assertEqual(complete[pin]["record_status"], "UNKNOWN_SOURCE")
+        complete_summary = _aggregate_daily(
+            [complete["v20"], complete["v27"]]
+        )
+        self.assertTrue(
+            all(item["validated_fresh_count"] == 0 for item in complete_summary)
+        )
+
+        rejected_statuses = (
+            "RUNNING",
+            "PARTIAL UPDATE",
+            "API ERROR",
+            "MODEL ERROR",
+            "INVALID AGE",
+            "SUCCESS | UNRECOGNIZED",
+        )
+        for status in rejected_statuses:
+            with self.subTest(status=status):
+                rejected = rows({**common, "v35": status})
+                self.assertEqual(rejected["v20"]["value_status"], "VALID")
+                self.assertEqual(rejected["v20"]["record_status"], "UNVERIFIED")
+
+        missing_marker = rows({key: value for key, value in common.items() if key != "v37"})
+        self.assertEqual(missing_marker["v20"]["value_status"], "VALID")
+        self.assertEqual(missing_marker["v20"]["record_status"], "UNVERIFIED")
+        missing_status = rows({key: value for key, value in common.items() if key != "v35"})
+        self.assertEqual(missing_status["v20"]["value_status"], "VALID")
+        self.assertEqual(missing_status["v20"]["record_status"], "UNVERIFIED")
+        stale_marker = rows(
+            {**common, "v37": (NOW - timedelta(minutes=11)).isoformat()}
+        )
+        self.assertEqual(stale_marker["v20"]["value_status"], "VALID")
+        self.assertEqual(stale_marker["v20"]["record_status"], "UNVERIFIED")
+        self.assertEqual(stale_marker["v20"]["freshness_status"], "STALE")
+        future_marker = rows(
+            {**common, "v37": (NOW + timedelta(minutes=1)).isoformat()}
+        )
+        self.assertEqual(future_marker["v20"]["value_status"], "VALID")
+        self.assertEqual(future_marker["v20"]["record_status"], "UNVERIFIED")
+        self.assertEqual(future_marker["v20"]["freshness_status"], "INVALID")
+        incomplete = rows({key: value for key, value in common.items() if key != "v27"})
+        self.assertEqual(incomplete["v20"]["value_status"], "VALID")
+        self.assertEqual(incomplete["v20"]["record_status"], "UNVERIFIED")
+        offline = rows(common, connected=False)
+        self.assertEqual(offline["v20"]["value_status"], "VALID")
+        self.assertEqual(offline["v20"]["device_status"], "OFFLINE")
+        self.assertEqual(offline["v20"]["record_status"], "OFFLINE")
+        self.assertEqual(offline["v20"]["freshness_status"], "FRESH")
+
+    def test_ml2_unavailable_metrics_are_not_current_prediction_values(self):
+        common = {
+            "v20": 900,
+            "v27": 1200,
+            "v32": 100,
+            "v33": 1.2,
+            "v34": 28,
+            "v36": 7,
+            "v37": NOW.isoformat(),
+        }
+        negative_gain = {
+            **common,
+            "v35": "SUCCESS | NEGATIVE GAIN; V32/V33 UNCHANGED (FCR N/A)",
+        }
+        rows = {
+            row["pin"]: row
+            for row in build_snapshot(negative_gain, NOW, device_connected=True)["datastreams"]
+        }
+        self.assertEqual(rows["v20"]["value_status"], "VALID")
+        self.assertEqual(rows["v27"]["value_status"], "VALID")
+        self.assertEqual(rows["v32"]["value_status"], "VALID")
+        self.assertEqual(rows["v32"]["record_status"], "UNVERIFIED")
+        self.assertEqual(rows["v33"]["value_status"], "VALID")
+        self.assertEqual(rows["v33"]["record_status"], "UNVERIFIED")
+
+        fcr_unavailable = {
+            **common,
+            "v33": 1.2,
+            "v35": "SUCCESS | FCR NOT AVAILABLE; V33 UNCHANGED",
+        }
+        rows = {
+            row["pin"]: row
+            for row in build_snapshot(fcr_unavailable, NOW, device_connected=True)["datastreams"]
+        }
+        self.assertEqual(rows["v32"]["value_status"], "VALID")
+        self.assertEqual(rows["v33"]["value_status"], "VALID")
+        self.assertEqual(rows["v33"]["record_status"], "UNVERIFIED")
+
+class DatastreamContractTests(unittest.TestCase):
+
+    def test_updated_datastream_numeric_contract(self):
+        from telemetry_logger import _value_status
+
+        for value in (0, 1, 21):
+            self.assertEqual(_value_status("v22", value), "VALID")
+
+        for value in (-1, 1.5):
+            self.assertEqual(_value_status("v22", value), "INVALID")
+
+        self.assertEqual(_value_status("v22", None), "MISSING")
+
+        for pin in (
+            "v5", "v6", "v7", "v8", "v9", "v18",
+            "v28", "v31", "v38", "v39"
+        ):
+            for value in (0, 1):
+                self.assertEqual(_value_status(pin, value), "VALID")
+
+            for value in (-1, 2, 0.5, "ON"):
+                self.assertEqual(_value_status(pin, value), "INVALID")
+
+            self.assertEqual(_value_status(pin, None), "MISSING")
+
+        self.assertEqual(_value_status("v41", -1), "UNVERIFIED")
+        for value in (0, 1, 2, 3):
+            self.assertEqual(_value_status("v41", value), "VALID")
+
+        for value in (-2, 4, 1.5):
+            self.assertEqual(_value_status("v41", value), "INVALID")
+
+        self.assertEqual(_value_status("v41", None), "MISSING")
+        self.assertEqual(_value_status("v35", "x" * 120), "VALID")
+        self.assertEqual(_value_status("v35", "x" * 121), "INVALID")
+        self.assertEqual(
+            _value_status("v37", "2026-12-08T03:00:00+00:00"), "VALID"
+        )
+        self.assertEqual(_value_status("v37", "2026-12-08T03:00:00"), "INVALID")
+
+    def test_all_42_datastreams_are_registered(self):
+        self.assertEqual(
+            set(PIN_METADATA),
+            {f"v{i}" for i in range(42)}
+        )
+
+
+class PinNormalizationTests(unittest.TestCase):
+
+    def test_uppercase_pins_are_normalized(self):
+        record = build_snapshot(
+            {"V0": 27.2, "V1": 60.9},
+            NOW,
+            device_connected=True,
+        )
+
+        rows = {
+            row["pin"]: row
+            for row in record["datastreams"]
+        }
+
+        self.assertEqual(len(record["datastreams"]), 42)
+        self.assertEqual(rows["v0"]["value_json"], "27.2")
+        self.assertEqual(rows["v1"]["value_json"], "60.9")
+        self.assertNotIn("V0", rows)
+
+    def test_identical_duplicate_pins_are_collapsed(self):
+        record = build_snapshot(
+            {"V0": 25, "v0": 25},
+            NOW,
+            device_connected=True,
+        )
+
+        self.assertEqual(len(record["datastreams"]), 42)
+
+    def test_conflicting_duplicate_pins_are_rejected(self):
+        with self.assertRaises(ValueError):
+            build_snapshot(
+                {"V0": 25, "v0": 30},
+                NOW,
+                device_connected=True,
+            )
+
+    def test_uppercase_ml2_status_is_classified(self):
+        record = build_snapshot(
+            {
+                "V35": "SIMULATION / DEMO",
+                "V20": 800,
+            },
+            NOW,
+            device_connected=True,
+        )
+
+        rows = {
+            row["pin"]: row
+            for row in record["datastreams"]
+        }
+
+        self.assertEqual(
+            rows["v20"]["record_status"],
+            "SIMULATED"
+        )
 
 
 if __name__ == "__main__":

@@ -266,10 +266,10 @@ def test_publish_verifies_all_output_values_and_skips_unavailable_fcr():
     ).startswith("SUCCESS")
     assert "v33" not in client.writes
     assert set(client.writes).issubset({"v20", "v27", "v32", "v34", "v35", "v36", "v37"})
-    assert client.writes[-2:] == ["v35", "v37"]
+    assert client.writes[-2:] == ["v37", "v35"]
 
 
-def test_v37_is_the_last_output_attempt_even_when_its_update_fails():
+def test_timestamp_update_failure_marks_publication_partial():
     class TimestampFailureClient:
         def __init__(self):
             self.writes = []
@@ -293,10 +293,11 @@ def test_v37_is_the_last_output_attempt_even_when_its_update_fails():
             "2026-12-01T04:00:00+00:00",
         )
     assert error.value.status == "PARTIAL UPDATE"
-    assert client.writes[-2:] == ["v35", "v37"]
+    assert client.writes[-2:] == ["v37", "v35"]
+    assert client.values["v35"] == "PARTIAL UPDATE"
 
 
-def test_integration_mode_keeps_v37_last_after_timestamp_api_failure(tmp_path):
+def test_integration_mode_records_partial_after_timestamp_api_failure(tmp_path):
     class TimestampFailureClient:
         def __init__(self):
             self.writes = []
@@ -326,7 +327,8 @@ def test_integration_mode_keeps_v37_last_after_timestamp_api_failure(tmp_path):
             data_root=tmp_path / "history",
         )
     assert error.value.status == "PARTIAL UPDATE"
-    assert client.writes[-2:] == ["v35", "v37"]
+    assert client.writes[-2:] == ["v37", "v35"]
+    assert client.values["v35"] == "PARTIAL UPDATE"
     result = json.loads(
         (
             tmp_path
@@ -336,6 +338,35 @@ def test_integration_mode_keeps_v37_last_after_timestamp_api_failure(tmp_path):
         ).read_text()
     )
     assert result["publication_status"] == "PARTIAL UPDATE"
+
+
+def test_timestamp_readback_failure_marks_prediction_as_partial():
+    class TimestampReadbackFailureClient:
+        def __init__(self):
+            self.writes = []
+            self.values = {}
+
+        def update_output(self, pin, value):
+            self.writes.append(pin)
+            self.values[pin] = value
+
+        def read_output(self, pin):
+            if pin == "v37":
+                return "2026-12-01T04:00:01+00:00"
+            return self.values[pin]
+
+    client = TimestampReadbackFailureClient()
+    with pytest.raises(PublicationError) as error:
+        publish_prediction(
+            client,
+            valid_prediction(),
+            "SUCCESS",
+            "2026-12-01T04:00:00+00:00",
+        )
+
+    assert error.value.status == "PARTIAL UPDATE"
+    assert client.writes[-2:] == ["v37", "v35"]
+    assert client.values["v35"] == "PARTIAL UPDATE"
 
 
 def test_negative_gain_does_not_publish_negative_adg_or_fcr():
@@ -425,8 +456,8 @@ def test_prototype_integration_reads_inputs_publishes_reserved_outputs_and_isola
         "v37",
     }
     assert client.writes[-2:] == [
-        ("v35", "PROTOTYPE / TEST"),
         ("v37", record["timestamp"]),
+        ("v35", "PROTOTYPE / TEST"),
     ]
     assert record["publication_status"] == "PUBLISHED"
     assert record["age_input_days"] == 21
