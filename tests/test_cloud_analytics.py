@@ -1,6 +1,7 @@
 import csv
 import json
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 import pytest
 
@@ -452,6 +453,197 @@ def test_dry_run_never_constructs_blynk_client_and_is_separate(tmp_path):
     assert latest["inputs"]["temperature_c"] == 25
     assert latest["publication_status"] == "NOT PUBLISHED"
     assert not (tmp_path / "actual").exists()
+    assert result["shadow_early_warning"]["mode"] == "SHADOW ONLY"
+    assert result["shadow_early_warning"]["publication"] == "NOT PUBLISHED"
+
+
+def _forecast_evaluation_row(timestamp, *, temperature, forecast=None):
+    return {
+        "source": "actual",
+        "execution_mode": "live",
+        "timestamp_basis": "source_measurement",
+        "measurement_timestamp": timestamp.isoformat(),
+        "inputs_json": json.dumps({"temperature_c": temperature}),
+        "outputs_json": json.dumps(
+            {"v17": forecast} if forecast is not None else {}
+        ),
+        "validity_json": json.dumps(
+            {
+                "temperature_c": "VALID",
+                "measurement_timestamp": "VALID",
+                "temperature_forecast": "VALID" if forecast is not None else "MISSING",
+            }
+        ),
+    }
+
+
+def test_forecast_evaluation_scores_only_verified_horizon_pairs():
+    rows = []
+    for index in range(20):
+        issued_at = NOW + timedelta(hours=index)
+        rows.append(
+            _forecast_evaluation_row(
+                issued_at, temperature=25.0, forecast=28.0
+            )
+        )
+        rows.append(
+            _forecast_evaluation_row(
+                issued_at + timedelta(minutes=30), temperature=27.0
+            )
+        )
+
+    result = analytics.evaluate_temperature_forecast_history(rows)
+
+    assert result["paired_observations"] == 20
+    assert result["mae_c"] == 1.0
+    assert result["status"] == "PASS"
+    assert result["horizon_minutes"] == 30
+
+
+def test_forecast_evaluation_excludes_proxy_and_simulation_rows():
+    rows = [
+        {
+            **_forecast_evaluation_row(
+                NOW, temperature=25.0, forecast=28.0
+            ),
+            "source": "environmental_test",
+            "execution_mode": "environmental-test",
+            "timestamp_basis": "manual_confirmation_processing_proxy",
+        },
+        {
+            **_forecast_evaluation_row(
+                NOW + timedelta(minutes=30), temperature=27.0
+            ),
+            "source": "dry_run",
+            "execution_mode": "dry-run",
+            "timestamp_basis": "synthetic_fixture",
+        },
+    ]
+
+    result = analytics.evaluate_temperature_forecast_history(rows)
+
+    assert result["status"] == "INSUFFICIENT DATA"
+    assert result["paired_observations"] == 0
+    assert result["mae_c"] is None
+
+
+def test_forecast_evaluation_fails_when_mae_exceeds_initial_target():
+    rows = []
+    for index in range(20):
+        issued_at = NOW + timedelta(hours=index)
+        rows.append(
+            _forecast_evaluation_row(
+                issued_at, temperature=25.0, forecast=30.0
+            )
+        )
+        rows.append(
+            _forecast_evaluation_row(
+                issued_at + timedelta(minutes=30), temperature=27.0
+            )
+        )
+
+    result = analytics.evaluate_temperature_forecast_history(rows)
+
+    assert result["mae_c"] == 3.0
+    assert result["status"] == "FAIL"
+
+
+def test_shadow_early_warning_is_trend_only_and_never_publishes():
+    rising = analytics.build_shadow_early_warning(
+        {"temperature_c": 25},
+        {"v17": 26.5},
+        {"temperature_forecast": "VALID"},
+    )
+    insufficient = analytics.build_shadow_early_warning(
+        {"temperature_c": 25},
+        {},
+        {"temperature_forecast": "INSUFFICIENT DATA"},
+    )
+
+    assert rising["status"] == "RISING TEMPERATURE TREND"
+    assert rising["temperature_change_c"] == 1.5
+    assert rising["risk_threshold"] == "NOT CONFIGURED"
+    assert rising["publication"] == "NOT PUBLISHED"
+    assert insufficient["status"] == "INSUFFICIENT DATA"
+    assert insufficient["temperature_change_c"] is None
+
+
+def test_performance_offline_reference_uses_existing_simulation_pipeline():
+    result = analytics.run_performance_offline_reference()
+
+    assert result["source"] == "SIMULATION"
+    assert result["execution_status"] == "SIMULATION / DEMO"
+    assert result["publication_status"] == "NOT PUBLISHED"
+    assert result["status"]["source"] == "SIMULATION"
+    fixture_path = (
+        Path(analytics.__file__).resolve().parent
+        / "performance"
+        / "test_data"
+        / "integrated_cloud_output_simulation.csv"
+    )
+    with fixture_path.open(newline="", encoding="utf-8") as fixture_file:
+        expected = next(csv.DictReader(fixture_file))
+
+    assert set(result["outputs"]) == set(expected)
+    for pin, expected_value in expected.items():
+        assert result["outputs"][pin] == pytest.approx(
+            float(expected_value), rel=0, abs=1e-6
+        ), pin
+
+
+def test_incomplete_performance_daily_history_does_not_validate_consumption():
+    import pandas as pd
+
+    from performance import performance_analytics as performance
+
+    root = Path(analytics.__file__).resolve().parent / "performance"
+    test_dir = root / "test_data"
+    performance.load_reference_data(
+        root / "reference_data" / "cobb500_performance_targets.csv"
+    )
+    weight_history = pd.read_csv(
+        test_dir / "weight_history_simulation.csv", parse_dates=["timestamp"]
+    )
+    daily_feed = pd.read_csv(
+        test_dir / "daily_feed_history_simulation.csv", parse_dates=["timestamp"]
+    ).iloc[:-1]
+    cumulative_history = pd.read_csv(
+        test_dir / "cumulative_feed_history_simulation.csv", parse_dates=["date"]
+    )
+    daily_validation = performance.validate_daily_history(
+        daily_feed,
+        expected_day="2026-12-06",
+        expected_flock_id="SIAIYAM-DEMO-001",
+    )
+    cumulative = performance.calculate_cumulative_feed(
+        cumulative_history,
+        expected_age=21,
+        expected_flock_id="SIAIYAM-DEMO-001",
+        expected_source="SIMULATION",
+        expected_population=10,
+    )
+    config = {
+        "flock_id": "SIAIYAM-DEMO-001",
+        "age_days": 21,
+        "sex": "male",
+        "initial_population": 10,
+        "mortality": 0,
+        "initial_weight_g": 42.0,
+        "cumulative_feed_per_bird_g": cumulative["cumulative_feed_per_bird_g"],
+        "daily_history_complete": daily_validation["daily_history_complete"],
+        "source": "SIMULATION",
+    }
+
+    outputs, status = performance.run_cloud_analytics(
+        config, weight_history, daily_feed
+    )
+
+    assert not daily_validation["daily_history_complete"]
+    assert outputs["v11"] is None
+    assert outputs["v24"] is None
+    assert outputs["v25"] is None
+    assert status["fulfillment_status"] == "INSUFFICIENT DATA"
+    assert not status["daily_history_complete"]
 
 
 def test_live_mode_fails_closed_before_any_client_or_request(tmp_path):

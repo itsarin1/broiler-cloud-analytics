@@ -383,6 +383,27 @@ class SnapshotTests(unittest.TestCase):
                 rows = list(csv.DictReader(source))
             self.assertEqual(len(rows), len(snapshot["datastreams"]))
 
+    def test_file_lock_is_released_when_persistence_fails(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            store = TelemetryStore(temp_dir)
+            snapshot = build_snapshot(
+                {"v0": 25},
+                NOW,
+                device_connected=True,
+                run_id="lock-release",
+            )
+            read_history = store._read_history
+
+            def fail_read():
+                raise OSError("read failed")
+
+            store._read_history = fail_read
+            with self.assertRaises(OSError):
+                store.persist(snapshot)
+
+            store._read_history = read_history
+            self.assertTrue(store.persist(snapshot))
+
     def test_daily_summary_rolls_over_at_asia_jakarta_midnight(self):
         before_midnight = build_snapshot(
             {"v0": 24},
