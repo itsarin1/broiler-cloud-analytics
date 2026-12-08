@@ -64,10 +64,11 @@ does not establish fresh measurement data. Value validity and freshness are
 separate fields.
 
 The logger labels missing values `MISSING`, out-of-contract values `INVALID`,
-offline polls `OFFLINE`, and explicitly indicated ML-2 runs `SIMULATED` or
-`PROTOTYPE` based on V35. When no such explicit mode marker is present, source
-classification remains `UNKNOWN`. API/network failure rows are retained as
-`API_ERROR`; absent values remain JSON `null`, never zero.
+and offline polls `OFFLINE`. An explicit simulated/prototype status in V35 is
+applied only to ML-2-owned rows; it does not classify separate sensor streams.
+When no such explicit mode marker is present, source classification remains
+`UNKNOWN`. API/network failure rows are retained as `API_ERROR`; absent values
+remain JSON `null`, never zero.
 
 The daily CSV is keyed by Asia/Jakarta date and pin. It includes quality/status
 counts, plus explicitly labeled `observed_poll_*` statistics for numeric values

@@ -1,5 +1,7 @@
 import csv
+import io
 import json
+import logging
 import tempfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
@@ -98,6 +100,34 @@ class BlynkClientTests(unittest.TestCase):
         self.assertEqual(caught.exception.code, "NETWORK_ERROR")
         self.assertNotIn(token, str(caught.exception))
         self.assertEqual(delays, [1.0])
+
+    def test_api_error_logging_never_emits_token_or_authenticated_url(self):
+        token = "secret-token-for-logger-test"
+        client = BlynkReadOnlyClient(
+            token,
+            "blynk.cloud",
+            opener=FakeOpener(
+                [URLError(f"failed https://blynk.cloud/?token={token}")]
+            ),
+            retries=0,
+        )
+        logger = logging.getLogger("test-telemetry-secret-redaction")
+        logger.handlers.clear()
+        logger.setLevel(logging.ERROR)
+        capture = io.StringIO()
+        logger.addHandler(logging.StreamHandler(capture))
+        with tempfile.TemporaryDirectory() as temp_dir:
+            collect_once(
+                client,
+                TelemetryStore(temp_dir),
+                run_id="redaction",
+                now=NOW,
+                logger=logger,
+            )
+        logger.handlers.clear()
+        self.assertNotIn(token, capture.getvalue())
+        self.assertNotIn("https://", capture.getvalue())
+        self.assertIn("NETWORK_ERROR", capture.getvalue())
 
     def test_rejects_bad_response_and_unsafe_hosts(self):
         for body in ("not json", "[]", '{"error":{"message":"secret"}}', '{"v0":NaN}'):
@@ -209,21 +239,26 @@ class SnapshotTests(unittest.TestCase):
 
     def test_simulation_and_prototype_statuses_are_not_validated(self):
         simulated = build_snapshot(
-            {"v0": 25, "v35": "SIMULATION / DEMO"},
+            {"v0": 25, "v20": 800, "v35": "SIMULATION / DEMO"},
             NOW,
             device_connected=True,
             run_id="simulated",
         )
         prototype = build_snapshot(
-            {"v0": 25, "v35": "PROTOTYPE / TEST"},
+            {"v0": 25, "v20": 800, "v35": "PROTOTYPE / TEST"},
             NOW,
             device_connected=True,
             run_id="prototype",
         )
         sim_temp = next(row for row in simulated["datastreams"] if row["pin"] == "v0")
+        sim_prediction = next(row for row in simulated["datastreams"] if row["pin"] == "v20")
         proto_temp = next(row for row in prototype["datastreams"] if row["pin"] == "v0")
-        self.assertEqual(sim_temp["record_status"], "SIMULATED")
-        self.assertEqual(proto_temp["record_status"], "PROTOTYPE")
+        proto_prediction = next(row for row in prototype["datastreams"] if row["pin"] == "v20")
+        self.assertEqual(simulated["data_classification"], "UNKNOWN")
+        self.assertEqual(sim_temp["record_status"], "UNKNOWN_FRESHNESS")
+        self.assertEqual(sim_prediction["record_status"], "SIMULATED")
+        self.assertEqual(proto_temp["record_status"], "UNKNOWN_FRESHNESS")
+        self.assertEqual(proto_prediction["record_status"], "PROTOTYPE")
 
     def test_api_error_is_a_persistable_snapshot_with_no_fabricated_values(self):
         class Client:
@@ -335,22 +370,22 @@ class SnapshotTests(unittest.TestCase):
 
     def test_stale_simulated_and_prototype_records_never_enter_validated_means(self):
         stale = build_snapshot(
-            {"v0": 25},
+            {"v20": 850},
             NOW,
             device_connected=True,
             run_id="stale",
             source_measurement_timestamps={
-                "v0": "2026-12-08T02:00:00+00:00"
+                "v20": "2026-12-08T02:00:00+00:00"
             },
         )["datastreams"]
         simulated = build_snapshot(
-            {"v0": 27, "v35": "SIMULATION / DEMO"},
+            {"v20": 27, "v35": "SIMULATION / DEMO"},
             NOW,
             device_connected=True,
             run_id="simulated",
         )["datastreams"]
         prototype = build_snapshot(
-            {"v0": 29, "v35": "PROTOTYPE / TEST"},
+            {"v20": 29, "v35": "PROTOTYPE / TEST"},
             NOW,
             device_connected=True,
             run_id="prototype",
@@ -359,7 +394,7 @@ class SnapshotTests(unittest.TestCase):
             row
             for record in (stale, simulated, prototype)
             for row in record
-            if row["pin"] == "v0"
+            if row["pin"] == "v20"
         ]
         result = _aggregate_daily(candidates)[0]
         self.assertEqual(result["validated_fresh_count"], 0)

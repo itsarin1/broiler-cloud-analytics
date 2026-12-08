@@ -12,7 +12,6 @@ import os
 import re
 import tempfile
 import time
-import uuid
 from datetime import datetime, timedelta, timezone
 from http.client import HTTPException
 from pathlib import Path
@@ -408,7 +407,7 @@ def build_snapshot(
     collection_utc = collection_time.astimezone(UTC)
     collection_jakarta = collection_utc.astimezone(JAKARTA)
     canonical_values = dict(sorted((values or {}).items()))
-    data_classification = _classify_data(canonical_values, device_connected)
+    ml2_classification = _classify_data(canonical_values, device_connected)
     identity = (
         f"run:{run_id}"
         if run_id is not None
@@ -424,6 +423,13 @@ def build_snapshot(
     for pin, value in sorted(pins.items(), key=lambda item: item[0].lower()):
         key = _pin_key(pin)
         metadata = PIN_METADATA.get(key)
+        row_classification = (
+            "OFFLINE"
+            if device_connected is False
+            else ml2_classification
+            if metadata and metadata["category"] == "ml2"
+            else "UNKNOWN"
+        )
         value_status = _value_status(pin, value)
         source_timestamp = measurement_timestamps.get(pin)
         if source_timestamp is None:
@@ -447,7 +453,7 @@ def build_snapshot(
                     if device_connected is False
                     else "UNKNOWN"
                 ),
-                "data_classification": data_classification,
+                "data_classification": row_classification,
                 "api_status": api_status,
                 "api_error_code": api_error_code or "",
                 "pin": pin,
@@ -463,7 +469,7 @@ def build_snapshot(
                 "record_status": _record_status(
                     api_status,
                     device_connected,
-                    data_classification,
+                    row_classification,
                     value_status,
                     freshness_status,
                 ),
@@ -484,7 +490,10 @@ def build_snapshot(
             if device_connected is False
             else "UNKNOWN"
         ),
-        "data_classification": data_classification,
+        "data_classification": (
+            "OFFLINE" if device_connected is False else "UNKNOWN"
+        ),
+        "ml2_data_classification": ml2_classification,
         "api_status": api_status,
         "api_error_code": api_error_code,
         "datastreams": records,
