@@ -514,7 +514,7 @@ def test_integration_mode_records_partial_after_timestamp_api_failure(tmp_path):
             return True
 
         def read_input(self, name):
-            return {"weight_g": 691.2, "age_days": 21, "sex": 1}[name]
+            return {"weight_g": 750.0, "age_days": 21, "sex": 1}[name]
 
         def update_output(self, pin, value):
             self.writes.append(pin)
@@ -619,7 +619,7 @@ def test_prototype_integration_reads_inputs_publishes_reserved_outputs_and_isola
 
         def read_input(self, name):
             self.read_inputs.append(name)
-            return {"weight_g": 691.2, "age_days": 21, "sex": 1}[name]
+            return {"weight_g": 750.0, "age_days": 21, "sex": 1}[name]
 
         def update_output(self, pin, value):
             self.writes.append((pin, value))
@@ -631,7 +631,7 @@ def test_prototype_integration_reads_inputs_publishes_reserved_outputs_and_isola
     client = PrototypeClient()
 
     def predict(age, weight, sex):
-        assert (age, weight, sex) == (21, 691.2, 1)
+        assert (age, weight, sex) == (21, 750.0, 1)
         result = valid_prediction()
         result["weight_input_g"] = weight
         result["weight_gain_g"] = result["weight_predicted_g"] - weight
@@ -670,7 +670,7 @@ def test_prototype_integration_reads_inputs_publishes_reserved_outputs_and_isola
     assert datetime.fromisoformat(client.values["v37"]).tzinfo is not None
     assert record["publication_status"] == "PUBLISHED"
     assert record["age_input_days"] == 21
-    assert record["weight_input_g"] == 691.2
+    assert record["weight_input_g"] == 750.0
     assert record["sex_input"] == 1
     assert not (data_root / "predictions.csv").exists()
     assert not (data_root / "latest_prediction.json").exists()
@@ -683,7 +683,7 @@ def test_prototype_integration_reads_inputs_publishes_reserved_outputs_and_isola
     assert rows[0]["execution_status"] == "SUCCESS"
     assert rows[0]["publication_status"] == "PUBLISHED"
     saved = json.loads((history / "latest_integration_test.json").read_text())
-    assert saved["weight_input_g"] == 691.2
+    assert saved["weight_input_g"] == 750.0
     assert saved["weight_predicted_g"] == record["weight_predicted_g"]
     assert saved["timestamp"] == record["timestamp"]
 

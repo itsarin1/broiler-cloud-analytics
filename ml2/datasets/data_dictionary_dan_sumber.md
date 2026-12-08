@@ -44,5 +44,5 @@ Aviagen, Ross 308/308 FF Broiler Performance Objectives 2022 (standar target bre
 Pengecekan: missing = 0, duplikat = 0, satuan konsisten (g), tidak ada outlier IQR pada ADG/pakan.
 
 ## Input/output inference (inference_ml2.py -> predict_next)
-Input: age_days in {0, 7, 14, 21, 28, 35}; bw_g adalah rata-rata kelompok dalam gram dan harus berada di dalam rentang observasi latih persis untuk umur tersebut (nilai di luar rentang ditolak, bukan diekstrapolasi); sex in {M,F}.
+Input: age_days in {0, 7, 14, 21, 28, 35}; bw_g adalah rata-rata kelompok dalam gram dan harus berada di dalam rentang observasi latih persis untuk kombinasi umur dan jenis kelamin tersebut (nilai di luar rentang ditolak, bukan diekstrapolasi); sex in {M,F}.
 Output: umur_target_hari, bobot_prediksi_g, pakan_prediksi_g_per_ekor, adg_prediksi_g_per_hari, fcr_periode_turunan, peringatan.

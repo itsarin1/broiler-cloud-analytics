@@ -37,7 +37,7 @@ The source dataset contains no daily temperature, humidity, or NH3 measurements.
 
 | Direction | Pin | Meaning | Validation / limit |
 |---|---|---|---|
-| Input | V3 | Representative group-mean starting weight (g) | Must be within the exact observed age-specific training range in the verified artifact; individual-bird weights and extrapolation are unsupported. |
+| Input | V3 | Representative group-mean starting weight (g) | Must be within the exact observed age-and-sex-specific training range; individual-bird weights and extrapolation are unsupported. |
 | Input | V22 | Start age (days) | Finite whole number in `{0, 7, 14, 21, 28, 35}`. |
 | Input | V31 | Sex | `0`/`F` is female; `1`/`M` is male. Unknown values are rejected. |
 | Output | V20 | Predicted weight (g) | 0-10,000. |
@@ -51,22 +51,25 @@ The source dataset contains no daily temperature, humidity, or NH3 measurements.
 
 `ml2/config.py` is the single source of truth for pin assignments. The client refuses to write any pin outside the eight ML-2 outputs. In particular, it never modifies V13/V14, ML-1 V26/V28-V30/V38-V41, or the V3/V22/V31 inputs. Prediction ranges are checked before publication. The V3 feature in the source dataset is an aggregate group mean; the software cannot verify that an operator-provided value is a representative flock mean, so live input remains a material provenance limitation. If gain is not positive, FCR is `null` in history and V33 is left unchanged; if ADG is negative, V32 is also left unchanged and V35 explains why. No invalid value is replaced with zero.
 
-The verified artifact's observed starting-weight ranges are narrow group-mean
-ranges, not individual-bird ranges:
+The checked-in aggregate training rows yield these narrow age-and-sex-specific
+starting-weight ranges. They represent only two treatment-group means per
+age/sex combination, not individual-bird ranges:
 
-| Start age (days) | Allowed observed range (g) |
-|---:|---:|
-| 0 | 46.60–46.65 |
-| 7 | 140.05–150.47 |
-| 14 | 337.36–362.83 |
-| 21 | 657.40–781.47 |
-| 28 | 1080.39–1275.39 |
-| 35 | 1449.59–1775.46 |
+| Start age (days) | Male range (g) | Female range (g) |
+|---:|---:|---:|
+| 0 | 46.60–46.65 | 46.60–46.65 |
+| 7 | 140.51–149.30 | 140.05–150.47 |
+| 14 | 347.79–362.83 | 337.36–357.07 |
+| 21 | 749.66–781.47 | 657.40–702.53 |
+| 28 | 1266.68–1275.39 | 1080.39–1097.25 |
+| 35 | 1728.96–1775.46 | 1449.59–1454.43 |
 
-Inference now rejects weights outside the observed range instead of accepting a
-0.7–1.3× extension and returning a successful extrapolation with only a warning.
-This conservative guard does not validate real flock inputs; a compatible
-representative weighing protocol and provenance are still required.
+Inference checks the sex-specific range against the broader age range recorded
+in the verified model artifact, then rejects values outside the observed band
+instead of accepting a 0.7–1.3× extension and returning a successful
+extrapolation with only a warning. This conservative guard does not validate
+real flock inputs; a compatible representative weighing protocol and provenance
+are still required.
 
 Publication marks V35 `RUNNING`, writes and reads back the available numeric
 outputs, creates V37 after those read-backs, writes and verifies it, then writes
