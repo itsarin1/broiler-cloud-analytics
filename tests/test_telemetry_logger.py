@@ -216,6 +216,39 @@ class SnapshotTests(unittest.TestCase):
         self.assertEqual(temp_summary["offline_count"], 1)
         self.assertEqual(temp_summary["invalid_count"], 1)
 
+    def test_mortality_requires_valid_population_and_cannot_exceed_it(self):
+        valid = build_snapshot(
+            {"v12": 8, "v23": 10},
+            NOW,
+            device_connected=True,
+            run_id="mortality-valid",
+        )
+        impossible = build_snapshot(
+            {"v12": 11, "v23": 10},
+            NOW,
+            device_connected=True,
+            run_id="mortality-too-high",
+        )
+        unknown_population = build_snapshot(
+            {"v12": 8},
+            NOW,
+            device_connected=True,
+            run_id="mortality-no-population",
+        )
+
+        def mortality_row(record):
+            return next(row for row in record["datastreams"] if row["pin"] == "v12")
+
+        self.assertEqual(mortality_row(valid)["value_status"], "VALID")
+        self.assertEqual(mortality_row(valid)["record_status"], "UNKNOWN_FRESHNESS")
+        self.assertEqual(mortality_row(impossible)["value_status"], "INVALID")
+        self.assertEqual(mortality_row(impossible)["record_status"], "INVALID")
+        self.assertEqual(mortality_row(unknown_population)["value_status"], "UNVERIFIED")
+        self.assertEqual(mortality_row(unknown_population)["record_status"], "UNVERIFIED")
+        summary = _aggregate_daily(unknown_population["datastreams"])
+        mortality_summary = next(row for row in summary if row["pin"] == "v12")
+        self.assertEqual(mortality_summary["observed_poll_mean_json"], "")
+
     def test_source_measurement_timestamp_classifies_fresh_stale_and_future(self):
         source_times = {
             "v0": (NOW - timedelta(minutes=2)).isoformat(),

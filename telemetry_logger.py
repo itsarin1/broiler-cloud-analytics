@@ -312,7 +312,7 @@ def _pin_key(pin):
     return pin.lower()
 
 
-def _value_status(pin, value):
+def _value_status(pin, value, snapshot_values=None):
     key = _pin_key(pin)
     if key not in PIN_METADATA:
         return "UNVERIFIED"
@@ -330,6 +330,12 @@ def _value_status(pin, value):
             return "INVALID"
         if key in ("v3", "v22") and value <= 0:
             return "INVALID"
+        if key == "v12":
+            population = (snapshot_values or {}).get("v23")
+            if _value_status("v23", population) != "VALID":
+                return "UNVERIFIED"
+            if value > population:
+                return "INVALID"
         return "VALID"
     if key == "v31":
         return "VALID" if str(value).strip().upper() in ("0", "1", "F", "M") else "INVALID"
@@ -384,6 +390,8 @@ def _record_status(
         return "SIMULATED"
     if data_classification == "PROTOTYPE":
         return "PROTOTYPE"
+    if value_status == "UNVERIFIED":
+        return "UNVERIFIED"
     if freshness_status == "STALE":
         return "STALE"
     if freshness_status == "INVALID":
@@ -407,6 +415,7 @@ def build_snapshot(
     collection_utc = collection_time.astimezone(UTC)
     collection_jakarta = collection_utc.astimezone(JAKARTA)
     canonical_values = dict(sorted((values or {}).items()))
+    snapshot_values = {_pin_key(pin): value for pin, value in canonical_values.items()}
     ml2_classification = _classify_data(canonical_values, device_connected)
     identity = (
         f"run:{run_id}"
@@ -430,7 +439,7 @@ def build_snapshot(
             if metadata and metadata["category"] == "ml2"
             else "UNKNOWN"
         )
-        value_status = _value_status(pin, value)
+        value_status = _value_status(pin, value, snapshot_values)
         source_timestamp = measurement_timestamps.get(pin)
         if source_timestamp is None:
             source_timestamp = measurement_timestamps.get(key)
