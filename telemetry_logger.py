@@ -3,7 +3,7 @@
 
 import argparse
 import csv
-import fcntl
+import portalocker
 import hashlib
 import json
 import logging
@@ -633,7 +633,7 @@ class TelemetryStore:
 
     def persist(self, snapshot):
         with self.lock_path.open("a+", encoding="utf-8") as lock_file:
-            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+            portalocker.lock(lock_file, portalocker.LOCK_EX)
             try:
                 existing = self._read_history()
                 record_id = snapshot["record_id"]
@@ -649,7 +649,7 @@ class TelemetryStore:
                 self._write_daily(existing + snapshot["datastreams"])
                 return True
             finally:
-                fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+                portalocker.unlock(lock_file)
 
     def _write_daily(self, rows):
         summaries = _aggregate_daily(rows)

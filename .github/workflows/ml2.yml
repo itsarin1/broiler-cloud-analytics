@@ -83,7 +83,7 @@ jobs:
           cache: pip
           cache-dependency-path: ml2/requirements*.txt
       - name: Install inference dependencies
-        run: python -m pip install -r ml2/requirements.txt -r ml2/requirements-test.txt
+        run: python -m pip install -r ml2/requirements.txt -r ml2/requirements-test.txt portalocker==3.2.0
       - name: Verify original model files and environment
         run: python -m ml2.inference_ml2
       - name: Run offline tests
