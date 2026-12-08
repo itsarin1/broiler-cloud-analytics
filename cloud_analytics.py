@@ -1355,24 +1355,31 @@ def run_performance_offline_reference():
     cumulative_history = pd.read_csv(
         test_dir / "cumulative_feed_history_simulation.csv", parse_dates=["date"]
     )
+    expected_day = "2026-12-06"
+    expected_flock_id = "SIAIYAM-DEMO-001"
+    daily_history = performance.validate_daily_history(
+        daily_feed,
+        expected_day=expected_day,
+        expected_flock_id=expected_flock_id,
+    )
     cumulative = performance.calculate_cumulative_feed(
         cumulative_history,
         expected_age=21,
-        expected_flock_id="SIAIYAM-DEMO-001",
+        expected_flock_id=expected_flock_id,
         expected_source="SIMULATION",
         expected_population=10,
     )
     if cumulative["status"] != "VALID":
         raise AnalyticsError("Performance Analytics simulation history is invalid.")
     config = {
-        "flock_id": "SIAIYAM-DEMO-001",
+        "flock_id": expected_flock_id,
         "age_days": 21,
         "sex": "male",
         "initial_population": 10,
         "mortality": 0,
         "initial_weight_g": 42.0,
         "cumulative_feed_per_bird_g": cumulative["cumulative_feed_per_bird_g"],
-        "daily_history_complete": True,
+        "daily_history_complete": daily_history["daily_history_complete"],
         "source": "SIMULATION",
     }
     outputs, status = performance.run_cloud_analytics(

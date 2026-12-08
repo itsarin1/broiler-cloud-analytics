@@ -9,6 +9,7 @@ on:
       - cloud_analytics.py
       - requirements.txt
       - requirements-test.txt
+      - performance/**
       - docs/**
       - tests/**
       - .github/workflows/analytics_schedule.yml
@@ -20,6 +21,7 @@ on:
       - cloud_analytics.py
       - requirements.txt
       - requirements-test.txt
+      - performance/**
       - docs/**
       - tests/**
       - .github/workflows/analytics_schedule.yml

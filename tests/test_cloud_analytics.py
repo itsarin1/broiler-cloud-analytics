@@ -1,6 +1,7 @@
 import csv
 import json
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 import pytest
 
@@ -574,9 +575,75 @@ def test_performance_offline_reference_uses_existing_simulation_pipeline():
     assert result["execution_status"] == "SIMULATION / DEMO"
     assert result["publication_status"] == "NOT PUBLISHED"
     assert result["status"]["source"] == "SIMULATION"
-    assert set(result["outputs"]) == {
-        "v10", "v11", "v13", "v14", "v15", "v21", "v24", "v25"
+    fixture_path = (
+        Path(analytics.__file__).resolve().parent
+        / "performance"
+        / "test_data"
+        / "integrated_cloud_output_simulation.csv"
+    )
+    with fixture_path.open(newline="", encoding="utf-8") as fixture_file:
+        expected = next(csv.DictReader(fixture_file))
+
+    assert set(result["outputs"]) == set(expected)
+    for pin, expected_value in expected.items():
+        assert result["outputs"][pin] == pytest.approx(
+            float(expected_value), rel=0, abs=1e-6
+        ), pin
+
+
+def test_incomplete_performance_daily_history_does_not_validate_consumption():
+    import pandas as pd
+
+    from performance import performance_analytics as performance
+
+    root = Path(analytics.__file__).resolve().parent / "performance"
+    test_dir = root / "test_data"
+    performance.load_reference_data(
+        root / "reference_data" / "cobb500_performance_targets.csv"
+    )
+    weight_history = pd.read_csv(
+        test_dir / "weight_history_simulation.csv", parse_dates=["timestamp"]
+    )
+    daily_feed = pd.read_csv(
+        test_dir / "daily_feed_history_simulation.csv", parse_dates=["timestamp"]
+    ).iloc[:-1]
+    cumulative_history = pd.read_csv(
+        test_dir / "cumulative_feed_history_simulation.csv", parse_dates=["date"]
+    )
+    daily_validation = performance.validate_daily_history(
+        daily_feed,
+        expected_day="2026-12-06",
+        expected_flock_id="SIAIYAM-DEMO-001",
+    )
+    cumulative = performance.calculate_cumulative_feed(
+        cumulative_history,
+        expected_age=21,
+        expected_flock_id="SIAIYAM-DEMO-001",
+        expected_source="SIMULATION",
+        expected_population=10,
+    )
+    config = {
+        "flock_id": "SIAIYAM-DEMO-001",
+        "age_days": 21,
+        "sex": "male",
+        "initial_population": 10,
+        "mortality": 0,
+        "initial_weight_g": 42.0,
+        "cumulative_feed_per_bird_g": cumulative["cumulative_feed_per_bird_g"],
+        "daily_history_complete": daily_validation["daily_history_complete"],
+        "source": "SIMULATION",
     }
+
+    outputs, status = performance.run_cloud_analytics(
+        config, weight_history, daily_feed
+    )
+
+    assert not daily_validation["daily_history_complete"]
+    assert outputs["v11"] is None
+    assert outputs["v24"] is None
+    assert outputs["v25"] is None
+    assert status["fulfillment_status"] == "INSUFFICIENT DATA"
+    assert not status["daily_history_complete"]
 
 
 def test_live_mode_fails_closed_before_any_client_or_request(tmp_path):
