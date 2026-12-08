@@ -1,0 +1,111 @@
+name: Blynk Read-Only Telemetry Logging
+
+on:
+  push:
+    paths:
+      - telemetry_logger.py
+      - tests/test_telemetry_logger.py
+      - .github/workflows/telemetry_logging.yml
+      - docs/telemetry-logging.md
+  pull_request:
+    branches:
+      - main
+    paths:
+      - telemetry_logger.py
+      - tests/test_telemetry_logger.py
+      - .github/workflows/telemetry_logging.yml
+      - docs/telemetry-logging.md
+  schedule:
+    # GitHub Actions schedules can be delayed during high load.
+    - cron: "*/5 * * * *"
+  workflow_dispatch:
+    inputs:
+      confirm_read_only_collection:
+        description: Confirm this run may read and archive current Blynk datastream values
+        type: boolean
+        default: false
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: blynk-telemetry-history
+  cancel-in-progress: false
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Run mocked telemetry regression tests
+        run: python -m unittest discover -s tests -p 'test_telemetry_logger.py' -v
+
+  collect-and-archive:
+    needs: test
+    if: >-
+      (github.event_name == 'schedule' && vars.TELEMETRY_LOGGING_ENABLED == 'true') ||
+      (github.event_name == 'workflow_dispatch' && inputs.confirm_read_only_collection == true)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref }}
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Read Blynk and archive telemetry
+        env:
+          BLYNK_TOKEN: ${{ secrets.BLYNK_TOKEN }}
+          BLYNK_BASE_URL: ${{ vars.BLYNK_BASE_URL }}
+          GITHUB_RUN_ID: ${{ github.run_id }}
+        run: python telemetry_logger.py --data-dir data/telemetry --run-id "$GITHUB_RUN_ID"
+      - name: Commit only telemetry history
+        env:
+          BRANCH_NAME: ${{ github.ref_name }}
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add -- data/telemetry/history_v1.csv data/telemetry/daily_summary_v1.csv
+          if git diff --cached --quiet; then
+            echo "Telemetry history is unchanged; no commit is needed."
+            exit 0
+          fi
+          git commit -m "Archive Blynk telemetry run ${GITHUB_RUN_ID}"
+          for attempt in 1 2 3; do
+            if git push origin "HEAD:${BRANCH_NAME}"; then
+              exit 0
+            fi
+            echo "Push attempt ${attempt} failed; fetching latest branch and rebasing."
+            git fetch origin "${BRANCH_NAME}"
+            if ! git rebase "origin/${BRANCH_NAME}"; then
+              echo "Telemetry history conflicts with a concurrent update; refusing to overwrite data."
+              exit 1
+            fi
+          done
+          echo "Unable to push telemetry history after three safe attempts."
+          exit 1
+      - name: Write workflow summary
+        if: always()
+        run: |
+          {
+            echo "## Blynk Read-Only Telemetry Logging"
+            echo ""
+            echo "- Schedule: every five minutes; GitHub Actions may delay scheduled starts."
+            echo "- Blynk interaction: read-only \`getAll\` plus device connectivity status."
+            echo "- Source measurement timestamps are not supplied by \`getAll\`; freshness is UNKNOWN."
+            echo "- No values are written to Blynk."
+            echo "- Scheduled collection requires repository variable \`TELEMETRY_LOGGING_ENABLED=true\`."
+          } >> "$GITHUB_STEP_SUMMARY"
