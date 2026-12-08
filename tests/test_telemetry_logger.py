@@ -173,7 +173,11 @@ class SnapshotTests(unittest.TestCase):
         )
         self.assertEqual(
             {pin for pin, item in PIN_METADATA.items() if item["category"] == "actuator"},
-            {"v5", "v6", "v7", "v8", "v9", "v18", "v19"},
+            {"v5", "v6", "v7", "v8", "v9", "v18"},
+        )
+        self.assertEqual(
+            {pin for pin, item in PIN_METADATA.items() if item["category"] == "configuration"},
+            {"v19"},
         )
         self.assertEqual(PIN_METADATA["v2"]["units"], "ADC count")
         self.assertNotIn("ppm", PIN_METADATA["v2"]["units"])
@@ -316,7 +320,7 @@ class SnapshotTests(unittest.TestCase):
                 all(row["value_json"] == "null" for row in record["datastreams"])
             )
 
-    def test_unknown_ml1_and_actuator_mappings_are_archived_not_validated(self):
+    def test_unverified_ml1_and_invalid_actuator_values_are_archived(self):
         record = build_snapshot(
             {"v26": "PEAK", "v5": "ON", "v42": 7},
             NOW,
@@ -326,7 +330,7 @@ class SnapshotTests(unittest.TestCase):
         self.assertEqual(values["v26"]["category"], "ml1")
         self.assertEqual(values["v26"]["value_status"], "UNVERIFIED")
         self.assertEqual(values["v5"]["category"], "actuator")
-        self.assertEqual(values["v5"]["value_status"], "UNVERIFIED")
+        self.assertEqual(values["v5"]["value_status"], "INVALID")
         self.assertEqual(values["v42"]["category"], "unmapped")
 
     def test_duplicate_run_is_idempotent_and_daily_summary_rebuilt(self):
@@ -436,6 +440,102 @@ class SnapshotTests(unittest.TestCase):
         self.assertEqual(result["simulated_count"], 1)
         self.assertEqual(result["prototype_count"], 1)
         self.assertEqual(result["observed_poll_mean_json"], "")
+
+class DatastreamContractTests(unittest.TestCase):
+
+    def test_updated_datastream_numeric_contract(self):
+        from telemetry_logger import _value_status
+
+        for value in (0, 1, 21):
+            self.assertEqual(_value_status("v22", value), "VALID")
+
+        for value in (-1, 1.5):
+            self.assertEqual(_value_status("v22", value), "INVALID")
+
+        self.assertEqual(_value_status("v22", None), "MISSING")
+
+        for pin in (
+            "v5", "v6", "v7", "v8", "v9", "v18",
+            "v28", "v31", "v38", "v39"
+        ):
+            for value in (0, 1):
+                self.assertEqual(_value_status(pin, value), "VALID")
+
+            for value in (-1, 2, 0.5, "ON"):
+                self.assertEqual(_value_status(pin, value), "INVALID")
+
+            self.assertEqual(_value_status(pin, None), "MISSING")
+
+        for value in (-1, 0, 1, 2, 3):
+            self.assertEqual(_value_status("v41", value), "VALID")
+
+        for value in (-2, 4, 1.5):
+            self.assertEqual(_value_status("v41", value), "INVALID")
+
+        self.assertEqual(_value_status("v41", None), "MISSING")
+
+    def test_all_42_datastreams_are_registered(self):
+        self.assertEqual(
+            set(PIN_METADATA),
+            {f"v{i}" for i in range(42)}
+        )
+
+
+class PinNormalizationTests(unittest.TestCase):
+
+    def test_uppercase_pins_are_normalized(self):
+        record = build_snapshot(
+            {"V0": 27.2, "V1": 60.9},
+            NOW,
+            device_connected=True,
+        )
+
+        rows = {
+            row["pin"]: row
+            for row in record["datastreams"]
+        }
+
+        self.assertEqual(len(record["datastreams"]), 42)
+        self.assertEqual(rows["v0"]["value_json"], "27.2")
+        self.assertEqual(rows["v1"]["value_json"], "60.9")
+        self.assertNotIn("V0", rows)
+
+    def test_identical_duplicate_pins_are_collapsed(self):
+        record = build_snapshot(
+            {"V0": 25, "v0": 25},
+            NOW,
+            device_connected=True,
+        )
+
+        self.assertEqual(len(record["datastreams"]), 42)
+
+    def test_conflicting_duplicate_pins_are_rejected(self):
+        with self.assertRaises(ValueError):
+            build_snapshot(
+                {"V0": 25, "v0": 30},
+                NOW,
+                device_connected=True,
+            )
+
+    def test_uppercase_ml2_status_is_classified(self):
+        record = build_snapshot(
+            {
+                "V35": "SIMULATION / DEMO",
+                "V20": 800,
+            },
+            NOW,
+            device_connected=True,
+        )
+
+        rows = {
+            row["pin"]: row
+            for row in record["datastreams"]
+        }
+
+        self.assertEqual(
+            rows["v20"]["record_status"],
+            "SIMULATED"
+        )
 
 
 if __name__ == "__main__":

@@ -60,8 +60,18 @@ _register(
 _register(
     "actuator",
     [
-        (pin, f"actuator_v{pin}_unverified_semantics", "unknown")
-        for pin in (*range(5, 10), 18, 19)
+        (5, "exhaust_fan", "boolean"),
+        (6, "mist_sprayer", "boolean"),
+        (7, "heater_lamp", "boolean"),
+        (8, "feed_conveyor", "boolean"),
+        (9, "manual_mode", "boolean"),
+        (18, "buzzer", "boolean"),
+    ],
+)
+_register(
+    "configuration",
+    [
+        (19, "cloud_parameter", "text"),
     ],
 )
 _register(
@@ -82,8 +92,14 @@ _register(
 _register(
     "ml1",
     [
-        (pin, f"ml1_v{pin}_unverified_semantics", "unknown")
-        for pin in (*range(26, 31), *range(38, 42))
+        (26, "gas_signal_phase", "category"),
+        (28, "ml1_exhaust_request", "boolean"),
+        (29, "ml1_inference_latency", "us"),
+        (30, "ml1_model_status", "status"),
+        (38, "ml1_alarm_request", "boolean"),
+        (39, "gas_sensor_validity", "boolean"),
+        (40, "ml1_sampling_interval", "ms"),
+        (41, "ml1_predicted_class", "category"),
     ],
 )
 _register(
@@ -128,8 +144,28 @@ NUMERIC_LIMITS = {
     "v33": (0.0, 10.0),
     "v34": (0.0, 40.0),
     "v36": (0.0, 7.0),
+    "v5": (0.0, 1.0),
+    "v6": (0.0, 1.0),
+    "v7": (0.0, 1.0),
+    "v8": (0.0, 1.0),
+    "v9": (0.0, 1.0),
+    "v18": (0.0, 1.0),
+    "v28": (0.0, 1.0),
+    "v29": (0.0, 10000.0),
+    "v31": (0.0, 1.0),
+    "v38": (0.0, 1.0),
+    "v39": (0.0, 1.0),
+    "v40": (0.0, 60000.0),
+    "v41": (-1.0, 3.0),
 }
-INTEGER_PINS = frozenset(("v2", "v12", "v22", "v23", "v34", "v36"))
+INTEGER_PINS = frozenset((
+    "v2",
+    "v5", "v6", "v7", "v8", "v9",
+    "v12", "v18",
+    "v22", "v23",
+    "v28", "v31", "v34", "v36",
+    "v38", "v39", "v40", "v41",
+))
 CSV_FIELDS = (
     "schema_version",
     "record_id",
@@ -328,7 +364,7 @@ def _value_status(pin, value, snapshot_values=None):
             return "INVALID"
         if key in INTEGER_PINS and not float(value).is_integer():
             return "INVALID"
-        if key in ("v3", "v22") and value <= 0:
+        if key == "v3" and value <= 0:
             return "INVALID"
         if key == "v12":
             population = (snapshot_values or {}).get("v23")
@@ -337,14 +373,59 @@ def _value_status(pin, value, snapshot_values=None):
             if value > population:
                 return "INVALID"
         return "VALID"
-    if key == "v31":
-        return "VALID" if str(value).strip().upper() in ("0", "1", "F", "M") else "INVALID"
     if key == "v35":
-        return "VALID" if isinstance(value, str) and bool(value.strip()) else "INVALID"
+        return (
+            "VALID"
+            if isinstance(value, str)
+            and bool(value.strip())
+            and len(value) <= 120
+            else "INVALID"
+        )
+
     if key == "v37":
-        return "VALID" if isinstance(value, str) and _parse_aware_timestamp(value) else "INVALID"
+        return (
+            "VALID"
+            if isinstance(value, str)
+            and len(value) <= 64
+            and _parse_aware_timestamp(value) is not None
+            else "INVALID"
+        )
     return "UNVERIFIED"
 
+def _ml2_metric_status(pin, snapshot_values):
+    prediction_pins = {
+        "v20", "v27", "v32",
+        "v33", "v34", "v36",
+    }
+
+    if pin not in prediction_pins:
+        return None
+
+    status = (snapshot_values or {}).get("v35")
+
+    if not isinstance(status, str) or not status.strip():
+        return "UNVERIFIED"
+
+    normalized = status.strip().upper()
+    parts = normalized.split(" | ", 1)
+    base_status = parts[0]
+
+    if base_status not in (
+        "SUCCESS",
+        "SIMULATION / DEMO",
+        "PROTOTYPE / TEST",
+    ):
+        return "UNVERIFIED"
+
+    if "NEGATIVE GAIN" in normalized:
+        if pin in ("v32", "v33"):
+            return "UNVERIFIED"
+
+    if "FCR NOT AVAILABLE" in normalized:
+        if pin == "v33":
+            return "UNVERIFIED"
+
+    return None
 
 def _classify_data(values, device_connected):
     status_text = values.get("v35")
@@ -414,8 +495,17 @@ def build_snapshot(
         raise ValueError("Collection timestamp must include a timezone")
     collection_utc = collection_time.astimezone(UTC)
     collection_jakarta = collection_utc.astimezone(JAKARTA)
-    canonical_values = dict(sorted((values or {}).items()))
-    snapshot_values = {_pin_key(pin): value for pin, value in canonical_values.items()}
+    canonical_values = {}
+
+    for pin, value in sorted((values or {}).items()):
+        key = _pin_key(pin)
+
+        if key in canonical_values and canonical_values[key] != value:
+            raise ValueError(f"Conflicting values for datastream {key}")
+
+        canonical_values[key] = value
+
+    snapshot_values = canonical_values.copy()
     ml2_classification = _classify_data(canonical_values, device_connected)
     identity = (
         f"run:{run_id}"
@@ -427,7 +517,10 @@ def build_snapshot(
     record_id = hashlib.sha256(identity.encode("utf-8")).hexdigest()
     pins = dict.fromkeys(PIN_METADATA, None)
     pins.update(canonical_values)
-    measurement_timestamps = source_measurement_timestamps or {}
+    measurement_timestamps = {
+        _pin_key(pin): timestamp
+        for pin, timestamp in (source_measurement_timestamps or {}).items()
+    }
     records = []
     for pin, value in sorted(pins.items(), key=lambda item: item[0].lower()):
         key = _pin_key(pin)
@@ -440,6 +533,14 @@ def build_snapshot(
             else "UNKNOWN"
         )
         value_status = _value_status(pin, value, snapshot_values)
+
+        if value_status == "VALID":
+            metric_status = _ml2_metric_status(
+                key, snapshot_values
+            )
+
+            if metric_status is not None:
+                value_status = metric_status
         source_timestamp = measurement_timestamps.get(pin)
         if source_timestamp is None:
             source_timestamp = measurement_timestamps.get(key)
@@ -528,7 +629,7 @@ def _aggregate_daily(history_rows):
         if parsed is None:
             continue
         date_jakarta = parsed.astimezone(JAKARTA).date().isoformat()
-        key = (date_jakarta, row["pin"])
+        key = (date_jakarta, _pin_key(row["pin"]))
         grouped.setdefault(key, []).append(row)
 
     summaries = []
