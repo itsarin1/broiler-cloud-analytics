@@ -57,9 +57,21 @@ def calculate_feed_requirement(
         (df_cobb["sex"] == sex)
     ]
 
-    daily_feed = reference.iloc[0]["daily_feed_g"]
+    if len(reference) != 1:
+        return {
+            "status": (
+                "INSUFFICIENT DATA"
+                if reference.empty
+                else "AMBIGUOUS REFERENCE DATA"
+            ),
+            "v21": None
+        }
 
-    if pd.isna(daily_feed):
+    daily_feed = pd.to_numeric(
+        reference.iloc[0]["daily_feed_g"],
+        errors="coerce"
+    )
+    if pd.isna(daily_feed) or not np.isfinite(daily_feed) or daily_feed <= 0:
         return {
             "status": "INSUFFICIENT DATA",
             "v21": None
@@ -137,7 +149,6 @@ def calculate_productivity(
         age_days,
         initial_weight_g,
         current_weight_g,
-        cumulative_feed_per_bird_g,
         initial_population,
         mortality
     ]
@@ -155,7 +166,6 @@ def calculate_productivity(
         age_days < 0
         or initial_weight_g <= 0
         or current_weight_g <= 0
-        or cumulative_feed_per_bird_g < 0
         or initial_population <= 0
         or mortality < 0
         or mortality > initial_population
@@ -198,6 +208,19 @@ def calculate_productivity(
         result["status"] = "NO POSITIVE WEIGHT GAIN"
         return result
 
+    if cumulative_feed_per_bird_g is None or pd.isna(
+        cumulative_feed_per_bird_g
+    ):
+        result["status"] = "INSUFFICIENT FEED HISTORY"
+        return result
+
+    if (
+        not np.isfinite(cumulative_feed_per_bird_g)
+        or cumulative_feed_per_bird_g < 0
+    ):
+        result["status"] = "INVALID FEED DATA"
+        return result
+
     if cumulative_feed_per_bird_g == 0:
         result["status"] = "REVIEW FEED HISTORY"
         return result
@@ -225,20 +248,42 @@ def calculate_productivity(
     return result
 
 
-def analyze_feed_history(data):
+def analyze_feed_history(data, max_interval_minutes=60):
 
     df = data.copy()
-    df = df.sort_values("timestamp").reset_index(drop=True)
 
     if len(df) < 2:
         raise ValueError("Insufficient history")
 
+    parsed_timestamps = []
+    for value in df["timestamp"]:
+        try:
+            timestamp = pd.Timestamp(value)
+        except (TypeError, ValueError):
+            raise ValueError("Invalid timestamps") from None
+        if pd.isna(timestamp) or timestamp.tzinfo is None:
+            raise ValueError("Timezone-aware timestamps required")
+        parsed_timestamps.append(timestamp.tz_convert("UTC"))
+    df["timestamp"] = pd.DatetimeIndex(parsed_timestamps)
+    df = df.sort_values("timestamp").reset_index(drop=True)
+
     if df["timestamp"].duplicated().any():
         raise ValueError("Duplicate timestamps")
 
-    if df["timestamp"].isna().any():
-        raise ValueError("Invalid timestamps")
+    if (
+        not isinstance(max_interval_minutes, (int, np.integer))
+        or isinstance(max_interval_minutes, (bool, np.bool_))
+        or max_interval_minutes <= 0
+    ):
+        raise ValueError("Maximum feed interval must be a positive integer")
+    max_interval = pd.Timedelta(minutes=max_interval_minutes)
 
+    df["feed_stock_g"] = pd.to_numeric(
+        df["feed_stock_g"], errors="coerce"
+    )
+    df["confirmed_refill_g"] = pd.to_numeric(
+        df["confirmed_refill_g"], errors="coerce"
+    )
     df["stock_change_g"] = df["feed_stock_g"].diff()
 
     df["event"] = "BASELINE"
@@ -249,6 +294,15 @@ def analyze_feed_history(data):
 
         previous = df.iloc[i - 1]
         current = df.iloc[i]
+        elapsed = current["timestamp"] - previous["timestamp"]
+
+        if elapsed <= pd.Timedelta(0):
+            df.loc[i, "event"] = "OUT OF ORDER TIMESTAMP"
+            continue
+
+        if elapsed > max_interval:
+            df.loc[i, "event"] = "UNKNOWN INTERVAL"
+            continue
 
         valid = (
             previous["sensor_valid"] == True
@@ -292,10 +346,20 @@ def analyze_feed_history(data):
             df.loc[i, "event"] = "STABLE"
 
     valid_history = (
+        len(df) >= 2
+        and
         df["estimated_disappearance_g"]
         .iloc[1:]
         .notna()
         .all()
+    )
+    known_disappearance = df["estimated_disappearance_g"].iloc[1:].sum(
+        min_count=1
+    )
+    known_disappearance = (
+        float(known_disappearance)
+        if pd.notna(known_disappearance)
+        else None
     )
 
     summary = {
@@ -306,8 +370,10 @@ def analyze_feed_history(data):
         "initial_stock_g": df.iloc[0]["feed_stock_g"],
         "final_stock_g": df.iloc[-1]["feed_stock_g"],
         "total_refill_g": df["refill_g"].sum(),
+        "known_estimated_disappearance_g": known_disappearance,
+        "coverage_complete": valid_history,
         "estimated_disappearance_g": (
-            df["estimated_disappearance_g"].sum()
+            known_disappearance
             if valid_history else None
         )
     }
@@ -654,7 +720,13 @@ def run_cloud_analytics(config, weight_history, feed_history):
         initial_weight_g=config["initial_weight_g"],
         current_weight_g=output["v10"],
         cumulative_feed_per_bird_g=(
-            config["cumulative_feed_per_bird_g"]
+            config.get("cumulative_feed_per_bird_g")
+            if (
+                config.get("cumulative_feed_status") == "VALID"
+                and config.get("cumulative_feed_days")
+                == config["age_days"]
+            )
+            else None
         ),
         initial_population=config["initial_population"],
         mortality=config["mortality"]

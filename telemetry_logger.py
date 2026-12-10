@@ -3,7 +3,6 @@
 
 import argparse
 import csv
-from contextlib import contextmanager
 import hashlib
 import json
 import logging
@@ -19,11 +18,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode, urlsplit, urlunsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 from zoneinfo import ZoneInfo
-
-if os.name == "nt":
-    import msvcrt
-else:
-    import fcntl
+import portalocker
 
 
 UTC = timezone.utc
@@ -66,7 +61,13 @@ _register(
     "actuator",
     [
         (pin, f"actuator_v{pin}_unverified_semantics", "unknown")
-        for pin in (*range(5, 10), 18, 19)
+        for pin in (*range(5, 10), 18)
+    ],
+)
+_register(
+    "configuration",
+    [
+        (19, "cloud_configuration", "unknown"),
     ],
 )
 _register(
@@ -133,8 +134,29 @@ NUMERIC_LIMITS = {
     "v33": (0.0, 10.0),
     "v34": (0.0, 40.0),
     "v36": (0.0, 7.0),
+    "v5": (0.0, 1.0),
+    "v6": (0.0, 1.0),
+    "v7": (0.0, 1.0),
+    "v8": (0.0, 1.0),
+    "v9": (0.0, 1.0),
+    "v18": (0.0, 1.0),
+    "v28": (0.0, 1.0),
+    "v31": (0.0, 1.0),
+    "v38": (0.0, 1.0),
+    "v39": (0.0, 1.0),
+    "v41": (-1.0, 3.0),
 }
-INTEGER_PINS = frozenset(("v2", "v12", "v22", "v23", "v34", "v36"))
+INTEGER_PINS = frozenset((
+    "v2",
+    "v5", "v6", "v7", "v8", "v9",
+    "v12", "v18",
+    "v22", "v23",
+    "v28", "v31", "v34", "v36",
+    "v38", "v39", "v41",
+))
+BINARY_PINS = frozenset(
+    ("v5", "v6", "v7", "v8", "v9", "v18", "v28", "v38", "v39")
+)
 CSV_FIELDS = (
     "schema_version",
     "record_id",
@@ -313,31 +335,16 @@ def _parse_aware_timestamp(value):
     return parsed.astimezone(UTC)
 
 
-@contextmanager
-def _exclusive_file_lock(lock_file):
-    if os.name == "nt":
-        lock_file.seek(0, os.SEEK_END)
-        if lock_file.tell() == 0:
-            lock_file.write("0")
-            lock_file.flush()
-        lock_file.seek(0)
-        msvcrt.locking(lock_file.fileno(), msvcrt.LK_LOCK, 1)
-        try:
-            yield
-        finally:
-            lock_file.seek(0)
-            msvcrt.locking(lock_file.fileno(), msvcrt.LK_UNLCK, 1)
-        return
-
-    fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
-    try:
-        yield
-    finally:
-        fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
-
-
 def _pin_key(pin):
     return pin.lower()
+
+
+def _same_datastream_value(left, right):
+    if isinstance(left, bool) or isinstance(right, bool):
+        return isinstance(left, bool) and isinstance(right, bool) and left == right
+    if isinstance(left, (int, float)) and isinstance(right, (int, float)):
+        return left == right
+    return type(left) is type(right) and left == right
 
 
 def _value_status(pin, value, snapshot_values=None):
@@ -356,7 +363,11 @@ def _value_status(pin, value, snapshot_values=None):
             return "INVALID"
         if key in INTEGER_PINS and not float(value).is_integer():
             return "INVALID"
-        if key in ("v3", "v22") and value <= 0:
+        if key in BINARY_PINS and value not in (0, 1):
+            return "INVALID"
+        if key == "v41" and value == -1:
+            return "UNVERIFIED"
+        if key == "v3" and value <= 0:
             return "INVALID"
         if key == "v12":
             population = (snapshot_values or {}).get("v23")
@@ -365,31 +376,76 @@ def _value_status(pin, value, snapshot_values=None):
             if value > population:
                 return "INVALID"
         return "VALID"
-    if key == "v31":
-        return "VALID" if str(value).strip().upper() in ("0", "1", "F", "M") else "INVALID"
     if key == "v35":
-        return "VALID" if isinstance(value, str) and bool(value.strip()) else "INVALID"
+        return (
+            "VALID"
+            if isinstance(value, str)
+            and bool(value.strip())
+            and len(value) <= 120
+            else "INVALID"
+        )
+
     if key == "v37":
-        return "VALID" if isinstance(value, str) and _parse_aware_timestamp(value) else "INVALID"
+        return (
+            "VALID"
+            if isinstance(value, str)
+            and len(value) <= 64
+            and _parse_aware_timestamp(value) is not None
+            else "INVALID"
+        )
     return "UNVERIFIED"
 
+def _ml2_metric_status(pin, snapshot_values, collection_time, device_connected):
+    unavailable_metrics = {
+        "SUCCESS | NEGATIVE GAIN; V32/V33 UNCHANGED (FCR N/A)": {"v32", "v33"},
+        "SUCCESS | FCR NOT AVAILABLE; V33 UNCHANGED": {"v33"},
+    }
+    prediction_pins = {"v20", "v27", "v32", "v33", "v34", "v36"}
+    if pin not in prediction_pins:
+        return None
 
-def _classify_data(values, device_connected):
+    status = (snapshot_values or {}).get("v35")
+    if not isinstance(status, str) or not status.strip():
+        return "UNVERIFIED"
+    normalized = status.strip().upper()
+    if normalized not in ("SUCCESS", *unavailable_metrics):
+        return "UNVERIFIED"
+    if device_connected is not True:
+        return "UNVERIFIED"
+
+    published_at = _parse_aware_timestamp((snapshot_values or {}).get("v37"))
+    if published_at is None:
+        return "UNVERIFIED"
+    now = collection_time.astimezone(UTC)
+    if published_at > now or now - published_at > MAX_MEASUREMENT_AGE:
+        return "UNVERIFIED"
+
+    unavailable = unavailable_metrics.get(normalized, set())
+    required = {"v20", "v27", "v34", "v36"}
+    required.update(prediction_pins - {"v20", "v27", "v34", "v36"} - unavailable)
+    if any(
+        _value_status(required_pin, (snapshot_values or {}).get(required_pin))
+        != "VALID"
+        for required_pin in required
+    ):
+        return "UNVERIFIED"
+    if pin in unavailable:
+        return "UNVERIFIED"
+    return None
+
+
+def _classify_data(values):
     status_text = values.get("v35")
     if isinstance(status_text, str):
         normalized = status_text.strip().upper()
-        if "SIMULATION" in normalized or "DEMO" in normalized:
+        if normalized.startswith("SIMULATION / DEMO"):
             return "SIMULATED"
-        if "PROTOTYPE" in normalized or "TEST" in normalized:
+        if normalized.startswith("PROTOTYPE / TEST"):
             return "PROTOTYPE"
-    if device_connected is False:
-        return "OFFLINE"
     return "UNKNOWN"
 
 
-def _freshness_status(source_timestamp, collection_time, device_connected):
-    if device_connected is False:
-        return "OFFLINE"
+def _freshness_status(source_timestamp, collection_time):
     if source_timestamp is None:
         return "UNKNOWN"
     parsed = _parse_aware_timestamp(source_timestamp)
@@ -404,7 +460,12 @@ def _freshness_status(source_timestamp, collection_time, device_connected):
 
 
 def _record_status(
-    api_status, device_connected, data_classification, value_status, freshness_status
+    api_status,
+    device_connected,
+    data_classification,
+    value_status,
+    freshness_status,
+    prediction_status=None,
 ):
     if api_status != "OK":
         return "API_ERROR"
@@ -418,7 +479,7 @@ def _record_status(
         return "SIMULATED"
     if data_classification == "PROTOTYPE":
         return "PROTOTYPE"
-    if value_status == "UNVERIFIED":
+    if value_status == "UNVERIFIED" or prediction_status == "UNVERIFIED":
         return "UNVERIFIED"
     if freshness_status == "STALE":
         return "STALE"
@@ -442,9 +503,20 @@ def build_snapshot(
         raise ValueError("Collection timestamp must include a timezone")
     collection_utc = collection_time.astimezone(UTC)
     collection_jakarta = collection_utc.astimezone(JAKARTA)
-    canonical_values = dict(sorted((values or {}).items()))
-    snapshot_values = {_pin_key(pin): value for pin, value in canonical_values.items()}
-    ml2_classification = _classify_data(canonical_values, device_connected)
+    canonical_values = {}
+
+    for pin, value in sorted((values or {}).items()):
+        key = _pin_key(pin)
+
+        if key in canonical_values and not _same_datastream_value(
+            canonical_values[key], value
+        ):
+            raise ValueError(f"Conflicting values for datastream {key}")
+
+        canonical_values[key] = value
+
+    snapshot_values = canonical_values.copy()
+    ml2_classification = _classify_data(canonical_values)
     identity = (
         f"run:{run_id}"
         if run_id is not None
@@ -455,25 +527,36 @@ def build_snapshot(
     record_id = hashlib.sha256(identity.encode("utf-8")).hexdigest()
     pins = dict.fromkeys(PIN_METADATA, None)
     pins.update(canonical_values)
-    measurement_timestamps = source_measurement_timestamps or {}
+    measurement_timestamps = {
+        _pin_key(pin): timestamp
+        for pin, timestamp in (source_measurement_timestamps or {}).items()
+    }
     records = []
     for pin, value in sorted(pins.items(), key=lambda item: item[0].lower()):
         key = _pin_key(pin)
         metadata = PIN_METADATA.get(key)
         row_classification = (
-            "OFFLINE"
-            if device_connected is False
-            else ml2_classification
+            ml2_classification
             if metadata and metadata["category"] == "ml2"
             else "UNKNOWN"
         )
         value_status = _value_status(pin, value, snapshot_values)
-        source_timestamp = measurement_timestamps.get(pin)
-        if source_timestamp is None:
-            source_timestamp = measurement_timestamps.get(key)
-        freshness_status = _freshness_status(
-            source_timestamp, collection_utc, device_connected
+        prediction_status = _ml2_metric_status(
+            key, snapshot_values, collection_utc, device_connected
         )
+        if metadata and metadata["category"] == "ml2":
+            freshness_timestamp = snapshot_values.get("v37")
+            source_timestamp = None
+        else:
+            source_timestamp = measurement_timestamps.get(key)
+            freshness_timestamp = source_timestamp
+        parsed_source_timestamp = _parse_aware_timestamp(source_timestamp)
+        stored_source_timestamp = (
+            parsed_source_timestamp.isoformat()
+            if parsed_source_timestamp is not None
+            else str(source_timestamp or "")
+        )
+        freshness_status = _freshness_status(freshness_timestamp, collection_utc)
         records.append(
             {
                 "schema_version": SCHEMA_VERSION,
@@ -481,7 +564,7 @@ def build_snapshot(
                 "run_id": str(run_id) if run_id is not None else "",
                 "collection_timestamp_utc": collection_utc.isoformat(),
                 "collection_timestamp_jakarta": collection_jakarta.isoformat(),
-                "source_measurement_timestamp_utc": source_timestamp or "",
+                "source_measurement_timestamp_utc": stored_source_timestamp,
                 "freshness_status": freshness_status,
                 "device_status": (
                     "ONLINE"
@@ -509,6 +592,7 @@ def build_snapshot(
                     row_classification,
                     value_status,
                     freshness_status,
+                    prediction_status,
                 ),
             }
         )
@@ -519,7 +603,7 @@ def build_snapshot(
         "collection_timestamp_utc": collection_utc.isoformat(),
         "collection_timestamp_jakarta": collection_jakarta.isoformat(),
         "source_measurement_timestamp_utc": None,
-        "freshness_status": "OFFLINE" if device_connected is False else "UNKNOWN",
+        "freshness_status": "UNKNOWN",
         "device_status": (
             "ONLINE"
             if device_connected is True
@@ -527,9 +611,7 @@ def build_snapshot(
             if device_connected is False
             else "UNKNOWN"
         ),
-        "data_classification": (
-            "OFFLINE" if device_connected is False else "UNKNOWN"
-        ),
+        "data_classification": "UNKNOWN",
         "ml2_data_classification": ml2_classification,
         "api_status": api_status,
         "api_error_code": api_error_code,
@@ -556,7 +638,7 @@ def _aggregate_daily(history_rows):
         if parsed is None:
             continue
         date_jakarta = parsed.astimezone(JAKARTA).date().isoformat()
-        key = (date_jakarta, row["pin"])
+        key = (date_jakarta, _pin_key(row["pin"]))
         grouped.setdefault(key, []).append(row)
 
     summaries = []
@@ -645,6 +727,20 @@ def _aggregate_daily(history_rows):
     return summaries
 
 
+def _csv_record_matches(existing, expected):
+    for field in CSV_FIELDS:
+        existing_value = existing.get(field)
+        expected_value = expected.get(field)
+        existing_value = "" if existing_value is None else str(existing_value)
+        expected_value = "" if expected_value is None else str(expected_value)
+        if field == "pin":
+            existing_value = _pin_key(existing_value)
+            expected_value = _pin_key(expected_value)
+        if existing_value != expected_value:
+            return False
+    return True
+
+
 class TelemetryStore:
     def __init__(self, data_dir):
         self.data_dir = Path(data_dir)
@@ -659,22 +755,63 @@ class TelemetryStore:
         with self.history_path.open(encoding="utf-8", newline="") as source:
             return list(csv.DictReader(source))
 
+    def _append_history(self, rows):
+        if not rows:
+            return
+        write_header = (
+            not self.history_path.exists()
+            or self.history_path.stat().st_size == 0
+        )
+        with self.history_path.open("a", encoding="utf-8", newline="") as target:
+            writer = csv.DictWriter(target, fieldnames=CSV_FIELDS)
+            if write_header:
+                writer.writeheader()
+            writer.writerows(rows)
+
     def persist(self, snapshot):
         with self.lock_path.open("a+", encoding="utf-8") as lock_file:
-            with _exclusive_file_lock(lock_file):
+            portalocker.lock(lock_file, portalocker.LOCK_EX)
+            try:
                 existing = self._read_history()
                 record_id = snapshot["record_id"]
-                if any(row["record_id"] == record_id for row in existing):
-                    self._write_daily(existing)
-                    return False
-                write_header = not self.history_path.exists() or self.history_path.stat().st_size == 0
-                with self.history_path.open("a", encoding="utf-8", newline="") as target:
-                    writer = csv.DictWriter(target, fieldnames=CSV_FIELDS)
-                    if write_header:
-                        writer.writeheader()
-                    writer.writerows(snapshot["datastreams"])
+                existing_record = [
+                    row for row in existing if row.get("record_id") == record_id
+                ]
+                if existing_record:
+                    expected_by_pin = {
+                        _pin_key(row["pin"]): row
+                        for row in snapshot["datastreams"]
+                    }
+                    existing_by_pin = {}
+                    for row in existing_record:
+                        pin = _pin_key(row.get("pin", ""))
+                        expected = expected_by_pin.get(pin)
+                        if (
+                            expected is None
+                            or pin in existing_by_pin
+                            or not _csv_record_matches(row, expected)
+                        ):
+                            raise ValueError(
+                                f"Conflicting telemetry snapshot for record_id {record_id}"
+                            )
+                        existing_by_pin[pin] = row
+                    missing = [
+                        row
+                        for row in snapshot["datastreams"]
+                        if _pin_key(row["pin"]) not in existing_by_pin
+                    ]
+                    if not missing:
+                        self._write_daily(existing)
+                        return False
+                    self._append_history(missing)
+                    self._write_daily(existing + missing)
+                    return True
+
+                self._append_history(snapshot["datastreams"])
                 self._write_daily(existing + snapshot["datastreams"])
                 return True
+            finally:
+                portalocker.unlock(lock_file)
 
     def _write_daily(self, rows):
         summaries = _aggregate_daily(rows)

@@ -192,8 +192,6 @@ def validate_value(name, value):
         return None, "INVALID"
     if name == "weight_g" and number <= 0:
         return None, "INVALID"
-    if name == "age_days" and number <= 0:
-        return None, "INVALID"
     return number, "VALID"
 
 
@@ -226,19 +224,34 @@ def predict_temperature(samples, now=None):
     if current is None:
         return None, "INVALID"
 
-    unique = {}
+    observations = {}
     saw_older_valid_sample = False
     for sample in samples:
         timestamp = parse_timestamp(sample.get("timestamp"))
-        value, status = validate_value("temperature_c", sample.get("temperature_c"))
-        if timestamp is None or status != "VALID":
+        if timestamp is None:
             continue
         if timestamp > current:
             continue
+        value, status = validate_value("temperature_c", sample.get("temperature_c"))
         if current - timestamp > FORECAST_WINDOW:
-            saw_older_valid_sample = True
+            if status == "VALID":
+                saw_older_valid_sample = True
             continue
-        unique[timestamp] = value
+        observation = (
+            ("VALID", value)
+            if status == "VALID"
+            else ("INVALID", repr(sample.get("temperature_c")))
+        )
+        observations.setdefault(timestamp, set()).add(observation)
+
+    if any(len(values) > 1 for values in observations.values()):
+        return None, "INVALID"
+    unique = {}
+    for timestamp, values in observations.items():
+        if len(values) == 1:
+            status, value = next(iter(values))
+            if status == "VALID":
+                unique[timestamp] = value
 
     rows = sorted(unique.items())[-FORECAST_MAX_OBSERVATIONS:]
     if len(rows) < FORECAST_MIN_OBSERVATIONS:
@@ -347,8 +360,8 @@ def calculate_performance_index(survival_pct, average_weight_g, age_days, cumula
 
 def evaluate_temperature_forecast_history(rows):
     """Score only verified actual measurements at the configured forecast horizon."""
-    measurements = {}
-    forecasts = {}
+    measurement_observations = {}
+    forecast_observations = {}
     for row in rows:
         if (
             row.get("source") != "actual"
@@ -373,14 +386,36 @@ def evaluate_temperature_forecast_history(rows):
             "temperature_c", inputs.get("temperature_c")
         )
         if temperature_status == "VALID" and validity.get("temperature_c") == "VALID":
-            measurements[timestamp] = temperature
+            measurement = ("VALID", temperature)
+        else:
+            measurement = ("INVALID", repr(inputs.get("temperature_c")))
+        measurement_observations.setdefault(timestamp, set()).add(measurement)
         forecast = _finite_number(outputs.get("v17"))
         if (
             forecast is not None
             and 0 <= forecast <= 60
             and validity.get("temperature_forecast") == "VALID"
         ):
-            forecasts[timestamp] = forecast
+            forecast_observations.setdefault(timestamp, set()).add(
+                ("VALID", forecast)
+            )
+        elif outputs.get("v17") is not None:
+            forecast_observations.setdefault(timestamp, set()).add(
+                ("INVALID", repr(outputs.get("v17")))
+            )
+
+    measurements = {}
+    for timestamp, observations in measurement_observations.items():
+        if len(observations) == 1:
+            status, value = next(iter(observations))
+            if status == "VALID":
+                measurements[timestamp] = value
+    forecasts = {}
+    for timestamp, observations in forecast_observations.items():
+        if len(observations) == 1:
+            status, value = next(iter(observations))
+            if status == "VALID":
+                forecasts[timestamp] = value
 
     used_measurements = set()
     errors = []
@@ -621,9 +656,12 @@ class HistoryStore:
                 "last_feed_inventory_g": None,
                 "daily_disappearance_g": None,
                 "cumulative_disappearance_g": None,
+                "daily_coverage_complete": True,
+                "cumulative_coverage_complete": False,
                 "last_feed_observation_timestamp": None,
                 "performance_baseline": None,
                 "performance_last": None,
+                "performance_cycle_start_confirmed": False,
             }
         try:
             state = json.loads(self.state_path.read_text(encoding="utf-8"))
@@ -739,75 +777,102 @@ class HistoryStore:
         return samples
 
 
+def _mark_feed_gap(state):
+    state["feed_tracking_valid"] = False
+    state["daily_coverage_complete"] = False
+    state["cumulative_coverage_complete"] = False
+    state["performance_baseline"] = None
+
+
 def _feed_state_update(state, inventory, observed_at=None):
-    result = {"status": "INSUFFICIENT DATA", "daily": None, "cumulative": None}
+    state.setdefault("daily_coverage_complete", True)
+    state.setdefault("cumulative_coverage_complete", False)
+
+    def result(status):
+        return {
+            "status": status,
+            "daily": state.get("daily_disappearance_g"),
+            "cumulative": state.get("cumulative_disappearance_g"),
+            "daily_coverage_complete": state["daily_coverage_complete"],
+            "cumulative_coverage_complete": state["cumulative_coverage_complete"],
+        }
+
     if inventory is None:
-        state["feed_tracking_valid"] = False
-        state["daily_disappearance_g"] = None
-        state["cumulative_disappearance_g"] = None
-        state["performance_baseline"] = None
-        state["performance_last"] = None
-        result["status"] = "MISSING"
-        return result
+        _mark_feed_gap(state)
+        return result("MISSING")
+    inventory = _finite_number(inventory)
+    if inventory is None or inventory < 0:
+        _mark_feed_gap(state)
+        return result("INVALID")
+
+    timestamp = parse_timestamp(observed_at)
+    if timestamp is None:
+        _mark_feed_gap(state)
+        return result("MISSING TIMESTAMP" if observed_at is None else "INVALID TIMESTAMP")
+
+    previous_timestamp = parse_timestamp(state.get("last_feed_observation_timestamp"))
+    if previous_timestamp is not None and timestamp <= previous_timestamp:
+        if timestamp == previous_timestamp:
+            last_observed = _finite_number(
+                state.get("last_feed_observed_inventory_g")
+            )
+            if last_observed == inventory:
+                return result("DUPLICATE")
+            _mark_feed_gap(state)
+            return result("CONFLICTING TIMESTAMP")
+        _mark_feed_gap(state)
+        return result("OUT OF ORDER")
+
     raw_baseline = state.get("last_feed_inventory_g")
     baseline = _finite_number(raw_baseline)
     if raw_baseline is not None and baseline is None:
-        state["feed_tracking_valid"] = False
-        state["daily_disappearance_g"] = None
-        state["cumulative_disappearance_g"] = None
-        state["performance_baseline"] = None
-        result["status"] = "INVALID"
-        return result
-    timestamp = parse_timestamp(observed_at)
+        _mark_feed_gap(state)
+        return result("INVALID")
     if baseline is None or not state.get("feed_tracking_valid", False):
         state["last_feed_inventory_g"] = inventory
-        state["last_feed_observation_timestamp"] = (
-            timestamp.isoformat() if timestamp else None
-        )
+        state["last_feed_observed_inventory_g"] = inventory
+        state["last_feed_observation_timestamp"] = timestamp.isoformat()
         state["feed_tracking_valid"] = True
-        return result
-    previous_timestamp = parse_timestamp(state.get("last_feed_observation_timestamp"))
-    if timestamp is not None and previous_timestamp is not None:
-        elapsed = timestamp - previous_timestamp
-        previous_day = previous_timestamp.astimezone(TZ_JAKARTA).date()
-        current_day = timestamp.astimezone(TZ_JAKARTA).date()
-        if elapsed <= timedelta(0) or elapsed > FEED_MAX_INTERVAL or previous_day != current_day:
-            state["daily_disappearance_g"] = None
-            state["cumulative_disappearance_g"] = None
-            state["performance_baseline"] = None
-            state["performance_last"] = None
-            state["last_feed_inventory_g"] = inventory
-            state["last_feed_observation_timestamp"] = timestamp.isoformat()
-            state["feed_tracking_valid"] = True
-            return result
+        return result("INSUFFICIENT DATA")
+    if previous_timestamp is None:
+        _mark_feed_gap(state)
+        state["last_feed_inventory_g"] = inventory
+        state["last_feed_observation_timestamp"] = timestamp.isoformat()
+        state["feed_tracking_valid"] = True
+        return result("INSUFFICIENT DATA")
+
+    elapsed = timestamp - previous_timestamp
+    previous_day = previous_timestamp.astimezone(TZ_JAKARTA).date()
+    current_day = timestamp.astimezone(TZ_JAKARTA).date()
+    if elapsed > FEED_MAX_INTERVAL or previous_day != current_day:
+        _mark_feed_gap(state)
+        state["last_feed_inventory_g"] = inventory
+        state["last_feed_observed_inventory_g"] = inventory
+        state["last_feed_observation_timestamp"] = timestamp.isoformat()
+        state["feed_tracking_valid"] = True
+        return result("INSUFFICIENT DATA")
+
     delta = baseline - inventory
     if delta < -FEED_NOISE_G:
-        state["daily_disappearance_g"] = None
-        state["cumulative_disappearance_g"] = None
-        state["performance_baseline"] = None
-        state["performance_last"] = None
+        _mark_feed_gap(state)
         state["last_feed_inventory_g"] = inventory
-        state["last_feed_observation_timestamp"] = (
-            timestamp.isoformat() if timestamp else None
-        )
+        state["last_feed_observed_inventory_g"] = inventory
+        state["last_feed_observation_timestamp"] = timestamp.isoformat()
         state["feed_tracking_valid"] = True
-        result["refill_detected"] = True
-        result["status"] = "INSUFFICIENT DATA"
-        return result
+        refill = result("INSUFFICIENT DATA")
+        refill["refill_detected"] = True
+        return refill
     if -FEED_NOISE_G <= delta < FEED_NOISE_G:
-        return result
+        state["last_feed_observed_inventory_g"] = inventory
+        state["last_feed_observation_timestamp"] = timestamp.isoformat()
+        return result("INSUFFICIENT DATA")
     if delta > FEED_MAX_DELTA_G:
-        state["daily_disappearance_g"] = None
-        state["cumulative_disappearance_g"] = None
-        state["performance_baseline"] = None
-        state["performance_last"] = None
+        _mark_feed_gap(state)
         state["last_feed_inventory_g"] = inventory
-        state["last_feed_observation_timestamp"] = (
-            timestamp.isoformat() if timestamp else None
-        )
+        state["last_feed_observed_inventory_g"] = inventory
+        state["last_feed_observation_timestamp"] = timestamp.isoformat()
         state["feed_tracking_valid"] = True
-        result["status"] = "INVALID"
-        return result
+        return result("INVALID")
     daily = state.get("daily_disappearance_g")
     cumulative = state.get("cumulative_disappearance_g")
     state["daily_disappearance_g"] = (0.0 if daily is None else float(daily)) + delta
@@ -815,18 +880,9 @@ def _feed_state_update(state, inventory, observed_at=None):
         0.0 if cumulative is None else float(cumulative)
     ) + delta
     state["last_feed_inventory_g"] = inventory
-    state["last_feed_observation_timestamp"] = (
-        timestamp.isoformat() if timestamp else None
-    )
-    result.update(
-        {
-            "status": "VALID",
-            "daily": state["daily_disappearance_g"],
-            "cumulative": state["cumulative_disappearance_g"],
-            "refill_detected": False,
-        }
-    )
-    return result
+    state["last_feed_observed_inventory_g"] = inventory
+    state["last_feed_observation_timestamp"] = timestamp.isoformat()
+    return result("VALID")
 
 
 def _roll_daily_state(store, state, today, source, mode, processing_timestamp):
@@ -853,8 +909,14 @@ def _roll_daily_state(store, state, today, source, mode, processing_timestamp):
                 ),
                 "validity_status": (
                     "VALID"
-                    if first and state.get("daily_disappearance_g") is not None
-                    else "INSUFFICIENT DATA"
+                    if first
+                    and state.get("daily_disappearance_g") is not None
+                    and state.get("daily_coverage_complete", False)
+                    else (
+                        "INCOMPLETE COVERAGE"
+                        if first and state.get("daily_disappearance_g") is not None
+                        else "INSUFFICIENT DATA"
+                    )
                 ),
                 "processing_timestamp": processing_timestamp,
             }
@@ -863,6 +925,7 @@ def _roll_daily_state(store, state, today, source, mode, processing_timestamp):
         current += timedelta(days=1)
     state["daily_date"] = today.isoformat()
     state["daily_disappearance_g"] = None
+    state["daily_coverage_complete"] = True
 
 
 def _performance_outputs(
@@ -915,6 +978,7 @@ def _performance_outputs(
     if adg is None:
         return outputs, "INVALID"
     outputs["actual_adg_g_per_day"] = adg
+    interval_gain = representative_weight - float(previous["weight_g"])
     state["performance_last"] = {
         "weight_g": representative_weight,
         "live_birds": alive,
@@ -922,6 +986,8 @@ def _performance_outputs(
         "age_days": int(age),
         "timestamp": now_text,
     }
+    if interval_gain == 0:
+        return outputs, "NO POSITIVE WEIGHT GAIN"
 
     if not feed_interval_valid or cumulative_feed is None:
         return outputs, "VALID"
@@ -934,6 +1000,7 @@ def _performance_outputs(
             "initial_population": int(population),
             "cumulative_feed_g": cumulative_feed,
             "cumulative_flock_gain_g": 0.0,
+            "age_days": int(age),
             "timestamp": now_text,
         }
         return outputs, "VALID"
@@ -964,6 +1031,12 @@ def _performance_outputs(
     if fcr is None:
         return outputs, "VALID"
     outputs["actual_cumulative_fcr"] = fcr
+    if (
+        baseline.get("age_days") != 0
+        or not state.get("performance_cycle_start_confirmed", False)
+        or not state.get("cumulative_coverage_complete", False)
+    ):
+        return outputs, "VALID"
     survival_pct = 100.0 * alive / int(baseline["initial_population"])
     pi = calculate_performance_index(
         survival_pct, representative_weight, age, fcr
@@ -1120,9 +1193,15 @@ def process_snapshot(
         state, values["feed_inventory_g"], effective_timestamp
     )
     validity["daily_feed_disappearance"] = feed_result["status"]
-    if feed_result["daily"] is not None:
+    if (
+        feed_result["status"] == "VALID"
+        and feed_result["daily"] is not None
+        and feed_result["daily_coverage_complete"]
+    ):
         outputs["daily_feed_disappearance_g"] = feed_result["daily"]
         validity["daily_feed_disappearance"] = "VALID"
+    elif feed_result["daily"] is not None and not feed_result["daily_coverage_complete"]:
+        validity["daily_feed_disappearance"] = "INSUFFICIENT DATA"
 
     requirement, requirement_status = calculate_daily_requirement(
         target_per_bird_g,
@@ -1136,7 +1215,7 @@ def process_snapshot(
         outputs["daily_feed_requirement_g"] = requirement
         validity["daily_feed_requirement"] = "VALID"
         fulfillment, remaining, fulfillment_status = calculate_fulfillment(
-            feed_result["daily"], requirement
+            outputs.get("daily_feed_disappearance_g"), requirement
         )
         if fulfillment is not None:
             outputs["feed_fulfillment_pct"] = fulfillment
@@ -1171,12 +1250,29 @@ def process_snapshot(
         )
         outputs.update(performance)
     validity["performance"] = performance_status
-    for metric in (
-        "actual_adg_g_per_day",
-        "actual_cumulative_fcr",
-        "performance_index",
-    ):
-        validity[metric] = "VALID" if metric in outputs else performance_status
+    validity["actual_adg_g_per_day"] = (
+        "VALID"
+        if "actual_adg_g_per_day" in outputs
+        else performance_status
+    )
+    validity["actual_cumulative_fcr"] = (
+        "VALID"
+        if "actual_cumulative_fcr" in outputs
+        else (
+            "INSUFFICIENT DATA"
+            if performance_status == "VALID"
+            else performance_status
+        )
+    )
+    validity["performance_index"] = (
+        "VALID"
+        if "performance_index" in outputs
+        else (
+            "INSUFFICIENT DATA"
+            if performance_status == "VALID"
+            else performance_status
+        )
+    )
 
     forecast_status = "INSUFFICIENT DATA"
     if effective_timestamp is not None and validity["temperature_c"] == "VALID":
@@ -1379,6 +1475,8 @@ def run_performance_offline_reference():
         "mortality": 0,
         "initial_weight_g": 42.0,
         "cumulative_feed_per_bird_g": cumulative["cumulative_feed_per_bird_g"],
+        "cumulative_feed_status": cumulative["status"],
+        "cumulative_feed_days": cumulative.get("days_processed"),
         "daily_history_complete": daily_history["daily_history_complete"],
         "source": "SIMULATION",
     }

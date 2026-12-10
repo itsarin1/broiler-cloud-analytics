@@ -99,48 +99,59 @@ def _integration_result(record, age, weight, sex):
     }
 
 
-def publish_prediction(client, result, status, published_at):
-    """Write and read back only ML-2 output pins; never claim partial success."""
+def publish_prediction(
+    client, result, status, published_at=None, *, timestamp_factory=None
+):
+    """Write predictions before their publication timestamp and final status."""
     outputs = _output_values(result, status, published_at)
-    completion_pins = {
-        OUTPUT_PINS["published_at"],
-        OUTPUT_PINS["status"],
-    }
+    status_pin = OUTPUT_PINS["status"]
+    published_at_pin = OUTPUT_PINS["published_at"]
     prediction_outputs = {
-        pin: value for pin, value in outputs.items() if pin not in completion_pins
+        pin: value
+        for pin, value in outputs.items()
+        if pin not in (status_pin, published_at_pin)
     }
-    completion_outputs = {
-        pin: outputs[pin]
-        for pin in (OUTPUT_PINS["status"], OUTPUT_PINS["published_at"])
-        if pin in completion_pins
-    }
-    written = []
-    timestamp_update_attempted = False
+    prediction_write_attempted = False
     try:
+        client.update_output(status_pin, "RUNNING")
+        actual_status = client.read_output(status_pin)
+        if not _matches_output(status_pin, "RUNNING", actual_status):
+            raise BlynkAPIError("get", "Blynk running status read-back mismatch")
         for pin, value in prediction_outputs.items():
+            prediction_write_attempted = True
             client.update_output(pin, value)
-            written.append(pin)
         for pin, expected in prediction_outputs.items():
             actual = client.read_output(pin)
             if not _matches_output(pin, expected, actual):
                 raise BlynkAPIError("get", f"Blynk read-back mismatch for {pin}")
-        for pin, value in completion_outputs.items():
-            if pin == OUTPUT_PINS["published_at"]:
-                timestamp_update_attempted = True
-            client.update_output(pin, value)
-            written.append(pin)
-        for pin, expected in completion_outputs.items():
-            actual = client.read_output(pin)
-            if not _matches_output(pin, expected, actual):
-                raise BlynkAPIError("get", f"Blynk read-back mismatch for {pin}")
+        if published_at is None:
+            published_at = (timestamp_factory or _iso_timestamp)()
+        client.update_output(published_at_pin, published_at)
+        actual_published_at = client.read_output(published_at_pin)
+        if not _matches_output(
+            published_at_pin, published_at, actual_published_at
+        ):
+            raise BlynkAPIError("get", "Blynk publication timestamp read-back mismatch")
+        client.update_output(status_pin, status)
+        actual_status = client.read_output(status_pin)
+        if not _matches_output(status_pin, status, actual_status):
+            raise BlynkAPIError("get", "Blynk status read-back mismatch")
     except (BlynkAPIError, ValueError) as exc:
-        failure_status = "PARTIAL UPDATE" if written else "API ERROR"
-        if not timestamp_update_attempted:
-            try:
-                client.update_output(OUTPUT_PINS["status"], failure_status)
-            except (BlynkAPIError, ValueError):
-                pass
-        raise PublicationError(failure_status, str(exc)) from exc
+        failure_status = (
+            "PARTIAL UPDATE" if prediction_write_attempted else "API ERROR"
+        )
+        failure_marker_error = None
+        try:
+            client.update_output(status_pin, failure_status)
+            actual_status = client.read_output(status_pin)
+            if not _matches_output(status_pin, failure_status, actual_status):
+                raise BlynkAPIError("get", "Blynk status read-back mismatch")
+        except (BlynkAPIError, ValueError) as marker_exc:
+            failure_marker_error = marker_exc
+        message = str(exc)
+        if failure_marker_error is not None:
+            message += "; failure status could not be verified"
+        raise PublicationError(failure_status, message) from exc
     return status
 
 
@@ -253,8 +264,6 @@ def execute(
                     "Explicitly authorize prototype test publication before running integration-test mode.",
                 )
             client = client_factory()
-            if mode == "live":
-                client.update_output(OUTPUT_PINS["status"], "RUNNING")
             if not client.is_hardware_connected():
                 raise ExecutionError(
                     "DEVICE OFFLINE",
@@ -305,7 +314,12 @@ def execute(
 
         if client is not None:
             try:
-                publish_prediction(client, result, status, timestamp)
+                publish_prediction(
+                    client,
+                    result,
+                    status,
+                    timestamp_factory=lambda: _iso_timestamp(now),
+                )
             except PublicationError as exc:
                 if mode != "integration-test":
                     partial_record = _result_record(

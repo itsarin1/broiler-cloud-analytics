@@ -69,8 +69,8 @@ def test_model_digest_accepts_uppercase_repository_variable(monkeypatch):
     ("age", "weight", "sex", "target_age", "interval"),
     [
         (21, 750, "M", 28, 7),
-        (21, 750, "F", 28, 7),
-        (35, 2200, "M", 40, 5),
+        (21, 680, "F", 28, 7),
+        (35, 1730, "M", 40, 5),
     ],
 )
 def test_real_models_return_finite_interval_predictions(

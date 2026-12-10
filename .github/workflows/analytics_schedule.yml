@@ -89,7 +89,7 @@ jobs:
             requirements-test.txt
             ml2/requirements.txt
       - name: Install pinned validation and ML-2 dependencies
-        run: python -m pip install -r requirements-test.txt -r ml2/requirements.txt
+        run: python -m pip install -r requirements-test.txt -r ml2/requirements.txt portalocker==3.2.0
       - name: Run Cloud Analytics and ML-2 regression tests
         run: python -m pytest -q
       - name: Run offline Performance Analytics integration

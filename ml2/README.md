@@ -24,12 +24,12 @@ The repository includes the provided `model_bobot.joblib` and `model_pakan.jobli
 
 The model inputs, in required order, are `age_start_d`, `bw_start_g`, `sex_M`, and `interval_days`. The targets are interval-end body weight (g) and interval feed intake (g/bird). Supported start ages are 0, 7, 14, 21, 28, and 35 days; intervals are seven days except the final five-day interval from age 35 to 40. V27 is feed per bird for the whole interval, not a daily total. ADG is predicted weight gain divided by interval days; period FCR is interval feed divided by weight gain. FCR is unavailable when weight gain is not positive.
 
-The input dataset transcribes a published Cobb 500 study (Veterinary World 2026;19(10):4569-4588, DOI [10.14202/vetworld.2026.4569-4588](https://doi.org/10.14202/vetworld.2026.4569-4588)). The original study had 828 birds in four groups. The ML dataset contains 24 group-level aggregate rows across six intervals, not individual-bird observations. Evaluation used Leave-One-Group-Out CV across four groups from two barns.
+The input dataset is documented as a transcription of a published Cobb 500 study (Veterinary World 2026;19(10):4569-4588, DOI [10.14202/vetworld.2026.4569-4588](https://doi.org/10.14202/vetworld.2026.4569-4588)). The original study is reported as 828 birds in four groups. The checked-in ML dataset contains 24 group-level aggregate rows across six intervals, not individual-bird observations. The project documentation reports Leave-One-Group-Out CV across the four groups, but this checkout contains no training notebook/script, fold assignments, or held-out prediction records; those results could not be independently reproduced in this audit. Treat the comparison table below as historical reported results, not a fresh evaluation of the serialized artifacts.
 
 | Target | Gradient Boosting (MAE / RMSE / R²) | Age/sex baseline (MAE / RMSE / R²) | Interpretation |
 |---|---:|---:|---|
-| Interval-end weight (g) | 28.339 / 42.754 / 0.996 | 26.596 / 36.216 / 0.997 | Baseline is slightly better; do not claim ML superiority. |
-| Interval feed (g/bird) | 60.865 / 84.616 / 0.902 | 68.667 / 90.505 / 0.888 | Gradient Boosting is better on this evaluated target. |
+| Interval-end weight (g) | 28.339 / 42.754 / 0.996 | 26.596 / 36.216 / 0.997 | Historical report: baseline is slightly better; do not claim ML superiority. |
+| Interval feed (g/bird) | 60.865 / 84.616 / 0.902 | 68.667 / 90.505 / 0.888 | Historical report: Gradient Boosting is better on this target. |
 
 The source dataset contains no daily temperature, humidity, or NH3 measurements. This model cannot establish causal environmental effects, infer ammonia concentration, or claim generalization to another farm. It is a proof of concept. The prototype does not contain live chickens; an object weighed on its scale is not automatically a valid biological input.
 
@@ -37,7 +37,7 @@ The source dataset contains no daily temperature, humidity, or NH3 measurements.
 
 | Direction | Pin | Meaning | Validation / limit |
 |---|---|---|---|
-| Input | V3 | Current chicken weight (g) | Finite, greater than zero, at most 10,000 g, and within 0.7-1.3 times the source model's age-specific training range. |
+| Input | V3 | Representative group-mean starting weight (g) | Must be within the exact observed age-and-sex-specific training range; individual-bird weights and extrapolation are unsupported. |
 | Input | V22 | Start age (days) | Finite whole number in `{0, 7, 14, 21, 28, 35}`. |
 | Input | V31 | Sex | `0`/`F` is female; `1`/`M` is male. Unknown values are rejected. |
 | Output | V20 | Predicted weight (g) | 0-10,000. |
@@ -49,7 +49,45 @@ The source dataset contains no daily temperature, humidity, or NH3 measurements.
 | Output | V36 | Prediction interval (days) | 0-7. |
 | Output | V37 | Last successfully published prediction time | ISO 8601 UTC timestamp with `+00:00`. |
 
-`ml2/config.py` is the single source of truth for pin assignments. The client refuses to write any pin outside the eight ML-2 outputs. In particular, it never modifies V13/V14, ML-1 V26/V28-V30/V38-V41, or the V3/V22/V31 inputs. Prediction ranges are checked before publication. If gain is not positive, FCR is `null` in history and V33 is left unchanged; if ADG is negative, V32 is also left unchanged and V35 explains why. No invalid value is replaced with zero.
+`ml2/config.py` is the single source of truth for pin assignments. The client refuses to write any pin outside the eight ML-2 outputs. In particular, it never modifies V13/V14, ML-1 V26/V28-V30/V38-V41, or the V3/V22/V31 inputs. Prediction ranges are checked before publication. The V3 feature in the source dataset is an aggregate group mean; the software cannot verify that an operator-provided value is a representative flock mean, so live input remains a material provenance limitation. If gain is not positive, FCR is `null` in history and V33 is left unchanged; if ADG is negative, V32 is also left unchanged and V35 explains why. No invalid value is replaced with zero.
+
+The checked-in aggregate training rows yield these narrow age-and-sex-specific
+starting-weight ranges. They represent only two treatment-group means per
+age/sex combination, not individual-bird ranges:
+
+| Start age (days) | Male range (g) | Female range (g) |
+|---:|---:|---:|
+| 0 | 46.60–46.65 | 46.60–46.65 |
+| 7 | 140.51–149.30 | 140.05–150.47 |
+| 14 | 347.79–362.83 | 337.36–357.07 |
+| 21 | 749.66–781.47 | 657.40–702.53 |
+| 28 | 1266.68–1275.39 | 1080.39–1097.25 |
+| 35 | 1728.96–1775.46 | 1449.59–1454.43 |
+
+Inference checks the sex-specific range against the broader age range recorded
+in the verified model artifact, then rejects values outside the observed band
+instead of accepting a 0.7–1.3× extension and returning a successful
+extrapolation with only a warning. This conservative guard does not validate
+real flock inputs; a compatible representative weighing protocol and provenance
+are still required.
+
+Publication marks V35 `RUNNING`, writes and reads back the available numeric
+outputs, creates V37 after those read-backs, writes and verifies it, then writes
+and verifies the final V35 status. A failed write or read-back attempts to mark
+V35 `PARTIAL UPDATE` (or
+`API ERROR` when no prediction output was written) and verifies that status.
+If the failure status itself cannot be verified, the execution is still
+recorded as failed; existing Blynk values are not cleared or replaced with
+zero. The telemetry logger treats V32/V33 as unavailable when V35 says they
+were left unchanged, and it does not treat a successful-looking V35 alone as
+proof: it also requires a recent timezone-aware V37 and a complete set of
+status-required outputs. V37 is publication time, not sensor measurement
+time. Because the logger cannot verify the provenance/freshness of the V3
+input from Blynk, even a coherent prediction is not included in validated
+biological-measurement aggregates. Blynk does not provide an atomic
+multi-datastream transaction, so the RUNNING/final-status sequence reduces
+but cannot eliminate mixed snapshots seen by concurrent readers or writers.
+It is a conservative publication marker, not a transaction guarantee.
 
 ### Input freshness
 
@@ -152,7 +190,7 @@ The GitHub Actions dry-run is successful, but live deployment remains subject to
 
 ## Prototype integration test
 
-The `integration-test` workflow mode reads current values directly from Blynk V3 (weight), V22 (age), and V31 (sex), applies the supplied verified models and normal validation, then publishes only ML-2 output datastreams V20, V27, V32-V37. On a successful run V35 is exactly `PROTOTYPE / TEST`; V37 is published last after the other output values have been written and verified. This mode does not write simulated inputs, production live history, actual ADG/FCR, ML-1 pins, or actuator controls.
+The `integration-test` workflow mode reads current values directly from Blynk V3 (weight), V22 (age), and V31 (sex), applies the supplied verified models and normal validation, then publishes only ML-2 output datastreams V20, V27, V32-V37. On success V35 is exactly `PROTOTYPE / TEST`; available prediction outputs are written and read back before V37, and the final V35 status is written and verified after V37. If any publication step fails, the runner records a partial/failed result and attempts to replace the in-progress status with `PARTIAL UPDATE`. This mode does not write simulated inputs, production live history, actual ADG/FCR, ML-1 pins, or actuator controls.
 
 Before dispatching, manually refresh and inspect the prototype's V3/V22/V31 values and confirm they are biologically meaningful inputs in the model's training domain. In GitHub Actions, choose `execution_mode=integration-test` and explicitly set both `confirm_prototype_inputs_fresh=true` and `authorize_prototype_publish=true`. Either confirmation left false prevents the integration command from running. The mode intentionally publishes to the configured ML-2 outputs, so use it only when that test publication is authorized. Do not hardcode expected sample readings; the workflow always reads the current Blynk datastreams.
 

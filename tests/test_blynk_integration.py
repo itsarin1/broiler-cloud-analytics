@@ -1,5 +1,6 @@
 import csv
 import json
+from datetime import datetime
 from types import SimpleNamespace
 from urllib.error import HTTPError
 from unittest.mock import Mock
@@ -210,6 +211,7 @@ def test_partial_blynk_update_is_not_reported_as_success(tmp_path):
     class PartialClient:
         def __init__(self):
             self.writes = []
+            self.values = {}
 
         def is_hardware_connected(self):
             return True
@@ -221,9 +223,10 @@ def test_partial_blynk_update_is_not_reported_as_success(tmp_path):
             self.writes.append((pin, value))
             if pin == "v27":
                 raise BlynkAPIError("update", "simulated API failure")
+            self.values[pin] = value
 
-        def read_output(self, _pin):
-            return None
+        def read_output(self, pin):
+            return self.values.get(pin)
 
     args = SimpleNamespace(
         mode="live", confirm_input_fresh=True, age=None, bw=None, sex=None
@@ -238,6 +241,8 @@ def test_partial_blynk_update_is_not_reported_as_success(tmp_path):
         )
     assert error.value.status == "PARTIAL UPDATE"
     assert ("v35", "PARTIAL UPDATE") in client.writes
+    assert client.writes[0] == ("v35", "RUNNING")
+    assert client.writes[1][0] == "v20"
     with (tmp_path / "live" / "predictions.csv").open(encoding="utf-8") as file:
         rows = list(__import__("csv").DictReader(file))
     assert rows[-1]["publication_status"] == "PARTIAL UPDATE"
@@ -254,7 +259,7 @@ def test_publish_verifies_all_output_values_and_skips_unavailable_fcr():
             self.writes = []
 
         def update_output(self, pin, value):
-            self.writes.append(pin)
+            self.writes.append((pin, value))
             self.values[pin] = value
 
         def read_output(self, pin):
@@ -264,12 +269,214 @@ def test_publish_verifies_all_output_values_and_skips_unavailable_fcr():
     assert publish_prediction(
         client, result, "SUCCESS | FCR NOT AVAILABLE; V33 UNCHANGED", "2026-01-01T00:00:00+00:00"
     ).startswith("SUCCESS")
-    assert "v33" not in client.writes
-    assert set(client.writes).issubset({"v20", "v27", "v32", "v34", "v35", "v36", "v37"})
-    assert client.writes[-2:] == ["v35", "v37"]
+    assert "v33" not in {pin for pin, _value in client.writes}
+    assert {
+        pin for pin, _value in client.writes
+    }.issubset({"v20", "v27", "v32", "v34", "v35", "v36", "v37"})
+    assert client.writes[-2:] == [
+        ("v37", "2026-01-01T00:00:00+00:00"),
+        ("v35", "SUCCESS | FCR NOT AVAILABLE; V33 UNCHANGED"),
+    ]
+    assert client.writes[0] == ("v35", "RUNNING")
+    assert client.values["v35"] == "SUCCESS | FCR NOT AVAILABLE; V33 UNCHANGED"
 
 
-def test_v37_is_the_last_output_attempt_even_when_its_update_fails():
+def test_publication_timestamp_is_created_after_prediction_readbacks():
+    events = []
+    timestamp = "2026-12-08T14:00:00+00:00"
+
+    class OrderedClient:
+        def __init__(self):
+            self.values = {}
+
+        def update_output(self, pin, value):
+            events.append(("write", pin))
+            self.values[pin] = value
+
+        def read_output(self, pin):
+            events.append(("read", pin))
+            return self.values[pin]
+
+    def timestamp_factory():
+        events.append(("clock", None))
+        return timestamp
+
+    client = OrderedClient()
+    publish_prediction(
+        client,
+        valid_prediction(),
+        "SUCCESS",
+        timestamp_factory=timestamp_factory,
+    )
+
+    clock_index = events.index(("clock", None))
+    v37_write_index = events.index(("write", "v37"))
+    assert clock_index < v37_write_index
+    assert max(
+        index
+        for index, event in enumerate(events)
+        if event[0] == "read" and event[1] not in ("v35", "v37")
+    ) < clock_index
+    assert events[v37_write_index + 1] == ("read", "v37")
+    assert client.values["v37"] == timestamp
+
+
+def test_running_marker_readback_precedes_any_prediction_output():
+    class StaleStatusClient:
+        def __init__(self):
+            self.values = {"v35": "SUCCESS"}
+            self.writes = []
+
+        def update_output(self, pin, value):
+            self.writes.append((pin, value))
+            if pin == "v35" and value == "RUNNING":
+                return
+            self.values[pin] = value
+
+        def read_output(self, pin):
+            return self.values.get(pin)
+
+    client = StaleStatusClient()
+    with pytest.raises(PublicationError) as error:
+        publish_prediction(
+            client,
+            valid_prediction(),
+            "SUCCESS",
+            "2026-12-01T04:00:00+00:00",
+        )
+
+    assert error.value.status == "API ERROR"
+    assert client.writes == [
+        ("v35", "RUNNING"),
+        ("v35", "API ERROR"),
+    ]
+
+
+def test_first_prediction_write_failure_is_classified_as_partial():
+    class FirstOutputFailureClient:
+        def __init__(self):
+            self.values = {}
+            self.writes = []
+
+        def update_output(self, pin, value):
+            self.writes.append((pin, value))
+            if pin == "v20":
+                raise BlynkAPIError("update", "simulated write timeout")
+            self.values[pin] = value
+
+        def read_output(self, pin):
+            return self.values.get(pin)
+
+    client = FirstOutputFailureClient()
+    with pytest.raises(PublicationError) as error:
+        publish_prediction(
+            client,
+            valid_prediction(),
+            "SUCCESS",
+            "2026-12-01T04:00:00+00:00",
+        )
+
+    assert error.value.status == "PARTIAL UPDATE"
+    assert client.writes == [
+        ("v35", "RUNNING"),
+        ("v20", valid_prediction()["weight_predicted_g"]),
+        ("v35", "PARTIAL UPDATE"),
+    ]
+    assert client.values["v35"] == "PARTIAL UPDATE"
+
+
+def test_final_status_readback_failure_marks_publication_partial():
+    class FinalStatusReadbackFailureClient:
+        def __init__(self):
+            self.values = {}
+            self.writes = []
+
+        def update_output(self, pin, value):
+            self.writes.append((pin, value))
+            self.values[pin] = value
+
+        def read_output(self, pin):
+            if pin == "v35" and self.values.get(pin) == "SUCCESS":
+                return "RUNNING"
+            return self.values.get(pin)
+
+    client = FinalStatusReadbackFailureClient()
+    with pytest.raises(PublicationError) as error:
+        publish_prediction(
+            client,
+            valid_prediction(),
+            "SUCCESS",
+            "2026-12-01T04:00:00+00:00",
+        )
+
+    assert error.value.status == "PARTIAL UPDATE"
+    assert client.writes[-2:] == [
+        ("v35", "SUCCESS"),
+        ("v35", "PARTIAL UPDATE"),
+    ]
+    assert client.values["v35"] == "PARTIAL UPDATE"
+
+
+def test_final_status_write_failure_marks_publication_partial():
+    class FinalStatusWriteFailureClient:
+        def __init__(self):
+            self.values = {}
+            self.writes = []
+
+        def update_output(self, pin, value):
+            self.writes.append((pin, value))
+            if pin == "v35" and value == "SUCCESS":
+                raise BlynkAPIError("update", "simulated terminal status failure")
+            self.values[pin] = value
+
+        def read_output(self, pin):
+            return self.values.get(pin)
+
+    client = FinalStatusWriteFailureClient()
+    with pytest.raises(PublicationError) as error:
+        publish_prediction(
+            client,
+            valid_prediction(),
+            "SUCCESS",
+            "2026-12-01T04:00:00+00:00",
+        )
+
+    assert error.value.status == "PARTIAL UPDATE"
+    assert client.writes[-2:] == [
+        ("v35", "SUCCESS"),
+        ("v35", "PARTIAL UPDATE"),
+    ]
+    assert client.values["v35"] == "PARTIAL UPDATE"
+
+
+def test_unverified_failure_marker_is_reported():
+    class FailureMarkerClient:
+        def __init__(self):
+            self.values = {}
+
+        def update_output(self, pin, value):
+            if pin == "v35" and value == "PARTIAL UPDATE":
+                raise BlynkAPIError("update", "simulated marker outage")
+            self.values[pin] = value
+
+        def read_output(self, pin):
+            if pin == "v35" and self.values.get(pin) == "SUCCESS":
+                return "RUNNING"
+            return self.values.get(pin)
+
+    with pytest.raises(PublicationError) as error:
+        publish_prediction(
+            FailureMarkerClient(),
+            valid_prediction(),
+            "SUCCESS",
+            "2026-12-01T04:00:00+00:00",
+        )
+
+    assert error.value.status == "PARTIAL UPDATE"
+    assert "failure status could not be verified" in str(error.value)
+
+
+def test_timestamp_update_failure_marks_publication_partial():
     class TimestampFailureClient:
         def __init__(self):
             self.writes = []
@@ -293,10 +500,11 @@ def test_v37_is_the_last_output_attempt_even_when_its_update_fails():
             "2026-12-01T04:00:00+00:00",
         )
     assert error.value.status == "PARTIAL UPDATE"
-    assert client.writes[-2:] == ["v35", "v37"]
+    assert client.writes[-2:] == ["v37", "v35"]
+    assert client.values["v35"] == "PARTIAL UPDATE"
 
 
-def test_integration_mode_keeps_v37_last_after_timestamp_api_failure(tmp_path):
+def test_integration_mode_records_partial_after_timestamp_api_failure(tmp_path):
     class TimestampFailureClient:
         def __init__(self):
             self.writes = []
@@ -306,7 +514,7 @@ def test_integration_mode_keeps_v37_last_after_timestamp_api_failure(tmp_path):
             return True
 
         def read_input(self, name):
-            return {"weight_g": 691.2, "age_days": 21, "sex": 1}[name]
+            return {"weight_g": 750.0, "age_days": 21, "sex": 1}[name]
 
         def update_output(self, pin, value):
             self.writes.append(pin)
@@ -326,7 +534,8 @@ def test_integration_mode_keeps_v37_last_after_timestamp_api_failure(tmp_path):
             data_root=tmp_path / "history",
         )
     assert error.value.status == "PARTIAL UPDATE"
-    assert client.writes[-2:] == ["v35", "v37"]
+    assert client.writes[-2:] == ["v37", "v35"]
+    assert client.values["v35"] == "PARTIAL UPDATE"
     result = json.loads(
         (
             tmp_path
@@ -336,6 +545,35 @@ def test_integration_mode_keeps_v37_last_after_timestamp_api_failure(tmp_path):
         ).read_text()
     )
     assert result["publication_status"] == "PARTIAL UPDATE"
+
+
+def test_timestamp_readback_failure_marks_prediction_as_partial():
+    class TimestampReadbackFailureClient:
+        def __init__(self):
+            self.writes = []
+            self.values = {}
+
+        def update_output(self, pin, value):
+            self.writes.append(pin)
+            self.values[pin] = value
+
+        def read_output(self, pin):
+            if pin == "v37":
+                return "2026-12-01T04:00:01+00:00"
+            return self.values[pin]
+
+    client = TimestampReadbackFailureClient()
+    with pytest.raises(PublicationError) as error:
+        publish_prediction(
+            client,
+            valid_prediction(),
+            "SUCCESS",
+            "2026-12-01T04:00:00+00:00",
+        )
+
+    assert error.value.status == "PARTIAL UPDATE"
+    assert client.writes[-2:] == ["v37", "v35"]
+    assert client.values["v35"] == "PARTIAL UPDATE"
 
 
 def test_negative_gain_does_not_publish_negative_adg_or_fcr():
@@ -381,7 +619,7 @@ def test_prototype_integration_reads_inputs_publishes_reserved_outputs_and_isola
 
         def read_input(self, name):
             self.read_inputs.append(name)
-            return {"weight_g": 691.2, "age_days": 21, "sex": 1}[name]
+            return {"weight_g": 750.0, "age_days": 21, "sex": 1}[name]
 
         def update_output(self, pin, value):
             self.writes.append((pin, value))
@@ -393,7 +631,7 @@ def test_prototype_integration_reads_inputs_publishes_reserved_outputs_and_isola
     client = PrototypeClient()
 
     def predict(age, weight, sex):
-        assert (age, weight, sex) == (21, 691.2, 1)
+        assert (age, weight, sex) == (21, 750.0, 1)
         result = valid_prediction()
         result["weight_input_g"] = weight
         result["weight_gain_g"] = result["weight_predicted_g"] - weight
@@ -414,6 +652,7 @@ def test_prototype_integration_reads_inputs_publishes_reserved_outputs_and_isola
     )
 
     assert client.read_inputs == ["weight_g", "age_days", "sex"]
+    assert client.writes[0] == ("v35", "RUNNING")
     assert {pin for pin, _ in client.writes} == {
         "v20",
         "v27",
@@ -425,12 +664,13 @@ def test_prototype_integration_reads_inputs_publishes_reserved_outputs_and_isola
         "v37",
     }
     assert client.writes[-2:] == [
+        ("v37", client.values["v37"]),
         ("v35", "PROTOTYPE / TEST"),
-        ("v37", record["timestamp"]),
     ]
+    assert datetime.fromisoformat(client.values["v37"]).tzinfo is not None
     assert record["publication_status"] == "PUBLISHED"
     assert record["age_input_days"] == 21
-    assert record["weight_input_g"] == 691.2
+    assert record["weight_input_g"] == 750.0
     assert record["sex_input"] == 1
     assert not (data_root / "predictions.csv").exists()
     assert not (data_root / "latest_prediction.json").exists()
@@ -443,9 +683,53 @@ def test_prototype_integration_reads_inputs_publishes_reserved_outputs_and_isola
     assert rows[0]["execution_status"] == "SUCCESS"
     assert rows[0]["publication_status"] == "PUBLISHED"
     saved = json.loads((history / "latest_integration_test.json").read_text())
-    assert saved["weight_input_g"] == 691.2
+    assert saved["weight_input_g"] == 750.0
     assert saved["weight_predicted_g"] == record["weight_predicted_g"]
     assert saved["timestamp"] == record["timestamp"]
+
+
+def test_authorized_demo_publication_uses_running_and_final_markers(
+    monkeypatch, tmp_path
+):
+    monkeypatch.setenv("ML2_DEMO_PUBLISH_ENABLED", "true")
+
+    class DemoClient:
+        def __init__(self):
+            self.values = {}
+            self.writes = []
+
+        def update_output(self, pin, value):
+            self.writes.append((pin, value))
+            self.values[pin] = value
+
+        def read_output(self, pin):
+            return self.values[pin]
+
+    client = DemoClient()
+    args = SimpleNamespace(
+        mode="demo-simulation",
+        confirm_input_fresh=False,
+        authorize_prototype_publish=False,
+        publish_demo=True,
+        age="21",
+        bw="750",
+        sex="M",
+    )
+    record = execute(
+        args,
+        client_factory=lambda: client,
+        predictor=valid_prediction,
+        data_root=tmp_path / "demo",
+    )
+
+    assert client.writes[0] == ("v35", "RUNNING")
+    assert client.writes[-2:] == [
+        ("v37", client.values["v37"]),
+        ("v35", "SIMULATION / DEMO"),
+    ]
+    assert datetime.fromisoformat(client.values["v37"]).tzinfo is not None
+    assert record["publication_status"] == "SIMULATION PUBLISHED"
+    assert record["source"] == "simulation"
 
 
 @pytest.mark.parametrize(
@@ -527,7 +811,7 @@ def test_prototype_integration_out_of_domain_weight_does_not_publish_predictions
         "age_days": 21,
         "sex": 1,
     }[name]
-    with pytest.raises(InputValidationError, match="outside the trained"):
+    with pytest.raises(InputValidationError, match="outside the observed"):
         execute(
             _integration_args(),
             client_factory=lambda: client,

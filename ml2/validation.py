@@ -2,7 +2,7 @@
 
 import math
 
-from ml2.config import VALID_AGES
+from ml2.config import VALID_AGES, WEIGHT_RANGE_BY_AGE_SEX
 from ml2.errors import InputValidationError, ModelLoadError
 
 
@@ -56,18 +56,38 @@ def validate_input(age_days, bw_g, sex, weight_ranges=None):
     band = weight_ranges.get(age, weight_ranges.get(str(age)))
     if not band or len(band) != 2:
         raise ModelLoadError(f"Model training domain is unavailable for age {age}")
-    low, high = (float(value) for value in band)
-    if not math.isfinite(low) or not math.isfinite(high) or low <= 0 or high < low:
+    age_low, age_high = (float(value) for value in band)
+    if (
+        not math.isfinite(age_low)
+        or not math.isfinite(age_high)
+        or age_low <= 0
+        or age_high < age_low
+    ):
         raise ModelLoadError(f"Invalid model training domain for age {age}")
-    if weight < low * 0.7 or weight > high * 1.3:
+
+    sex_band = WEIGHT_RANGE_BY_AGE_SEX.get((age, normalized_sex))
+    if sex_band is None:
+        raise ModelLoadError(
+            f"Model training domain is unavailable for age {age}, sex {normalized_sex}"
+        )
+    low, high = (float(value) for value in sex_band)
+    if (
+        not math.isfinite(low)
+        or not math.isfinite(high)
+        or low <= 0
+        or high < low
+        or low < age_low
+        or high > age_high
+    ):
+        raise ModelLoadError(
+            f"Invalid age-sex model training domain for age {age}, sex {normalized_sex}"
+        )
+    if weight < low or weight > high:
         raise InputValidationError(
             "INPUT OUTSIDE MODEL DOMAIN",
-            f"weight {weight:g} g is outside the trained age-{age} biological domain",
+            f"weight {weight:g} g is outside the observed age-{age} sex-{normalized_sex} "
+            "training range "
+            f"{low:g}-{high:g} g",
         )
 
-    notices = []
-    if weight < low or weight > high:
-        notices.append(
-            f"Weight is outside the observed training range {low:g}-{high:g} g"
-        )
-    return age, weight, normalized_sex, notices
+    return age, weight, normalized_sex, []

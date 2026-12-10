@@ -1,0 +1,18 @@
+# Python virtual environments
+.venv/
+.venv-*/
+.venv-performance/
+venv/
+
+# Python cache
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Environment secrets
+.env
+.env.*
+!.env.example
+
+# Local telemetry lock
+.telemetry.lock
