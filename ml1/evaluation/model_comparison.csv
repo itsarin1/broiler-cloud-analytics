@@ -1,0 +1,7 @@
+Model,Accuracy,Macro_F1,Weighted_F1,Recall_Baseline(0),Recall_Stimulus(1),Recall_Peak(2),Recall_Recovery(3),F1_Stimulus(1),F1_Peak(2)
+Conventional Threshold (315),0.5549,0.3847,0.5558,0.7748,0.1963,0.0,0.6622,0.3158,0.0
+"Decision Tree (Depth=6, Standard)",0.5371,0.6203,0.5401,0.6358,0.1776,1.0,0.8243,0.2923,1.0
+"Decision Tree (Depth=6, Balanced)",0.6469,0.6909,0.6555,0.6821,0.8598,1.0,0.2432,0.739,1.0
+Logistic Regression,0.6053,0.5811,0.6205,0.702,0.5234,1.0,0.5,0.549,0.5882
+Random Forest (100 trees),0.6528,0.7013,0.6651,0.6954,0.8224,1.0,0.2973,0.7364,1.0
+Gradient Boosting,0.5371,0.6185,0.533,0.6026,0.1589,1.0,0.9189,0.2742,1.0
